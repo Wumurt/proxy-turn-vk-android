@@ -46,6 +46,10 @@ app/build/server/
 Thumbs.db
 Desktop.ini
 
+# ===== Локальные заметки =====
+# Личная инструкция по выпуску версии, на GitHub не нужна.
+RELEASE-HOWTO.md
+
 # ===== Misc =====
 *.log
 *.tmp
