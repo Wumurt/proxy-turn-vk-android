@@ -168,4 +168,23 @@ jobs:
           case "$GITHUB_REF_NAME" in
             *-alpha*|*-beta*|*-rc*) args+=(--prerelease) ;;
           esac
-          gh release create "$GITHUB_REF_NAME" dist/* "${args[@]}"
+
+          # Создание и заливку файлов разводим намеренно. Раньше здесь стоял один
+          # "gh release create <тег> dist/*", и он падал целиком, если релиз для
+          # тега уже существовал — например, созданный руками через интерфейс.
+          # Сборка при этом успевала пройти полностью, а файлы никуда не уезжали.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::notice::релиз $GITHUB_REF_NAME уже существует, дозаливаем файлы"
+          else
+            gh release create "$GITHUB_REF_NAME" "${args[@]}"
+          fi
+
+          # --clobber: повторный запуск перезаписывает файлы, а не спотыкается о них
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
+          # Убеждаемся, что уехало всё, что собрали: молчаливо неполный релиз
+          # хуже упавшей сборки.
+          expected="$(ls dist | wc -l)"
+          actual="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets | length')"
+          echo "файлов в dist: $expected, в релизе: $actual"
+          test "$expected" -eq "$actual"
