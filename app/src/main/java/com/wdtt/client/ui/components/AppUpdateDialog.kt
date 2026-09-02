@@ -164,7 +164,13 @@ fun AppUpdateDialog(
                                     if (release.downloadUrl != null && !isTagOnly) {
                                         scope.launch {
                                             withContext(Dispatchers.IO) {
-                                                downloadUpdate(context, release.downloadUrl, release.versionTag).collect { newState ->
+                                                downloadUpdate(
+                                                    context,
+                                                    release.downloadUrl,
+                                                    release.versionTag,
+                                                    release.apkFileName,
+                                                    release.checksumsUrl,
+                                                ).collect { newState ->
                                                     withContext(Dispatchers.Main) {
                                                         downloadState = newState
                                                         if (newState is DownloadState.Finished) {

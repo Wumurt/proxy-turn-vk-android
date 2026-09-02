@@ -9,6 +9,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
@@ -48,6 +49,9 @@ data class AppReleaseInfo(
     val releaseUrl: String,
     val source: RemoteVersionSource,
     val downloadUrl: String? = null,
+    /** Имя APK-файла в релизе — по нему ищется строка в SHA256SUMS.txt. */
+    val apkFileName: String? = null,
+    val checksumsUrl: String? = null,
     val releaseNotes: String = "",
     val isPrerelease: Boolean = false,
 )
@@ -335,8 +339,21 @@ private fun enrichReleaseWithAssets(info: AppReleaseInfo): AppReleaseInfo? {
  */
 private const val CLIENT_APK_MARKER = "-client-"
 
-private fun pickApkAssetUrl(assets: JSONArray): String? {
-    data class ApkAsset(val name: String, val url: String)
+private data class ApkAsset(val name: String, val url: String)
+
+/** Имя файла с суммами; кладётся в релиз .github/workflows/android-release.yml. */
+private const val CHECKSUMS_ASSET_NAME = "SHA256SUMS.txt"
+
+private fun pickChecksumsUrl(assets: JSONArray): String? {
+    for (i in 0 until assets.length()) {
+        val asset = assets.optJSONObject(i) ?: continue
+        if (!asset.optString("name").equals(CHECKSUMS_ASSET_NAME, ignoreCase = true)) continue
+        return asset.optString("browser_download_url").trim().takeIf { it.isNotBlank() }
+    }
+    return null
+}
+
+private fun pickApkAsset(assets: JSONArray): ApkAsset? {
     val apks = mutableListOf<ApkAsset>()
     for (i in 0 until assets.length()) {
         val asset = assets.optJSONObject(i) ?: continue
@@ -354,9 +371,9 @@ private fun pickApkAssetUrl(assets: JSONArray): String? {
     val candidates = apks.filter { it.name.contains(CLIENT_APK_MARKER, ignoreCase = true) == wantClient }
     if (candidates.isEmpty()) return null
 
-    return candidates.firstOrNull { it.name.contains("universal", ignoreCase = true) }?.url
-        ?: candidates.firstOrNull { it.name.contains("arm64", ignoreCase = true) }?.url
-        ?: candidates.first().url
+    return candidates.firstOrNull { it.name.contains("universal", ignoreCase = true) }
+        ?: candidates.firstOrNull { it.name.contains("arm64", ignoreCase = true) }
+        ?: candidates.first()
 }
 
 private fun JSONObject.toAppReleaseInfo(): AppReleaseInfo? {
@@ -365,13 +382,15 @@ private fun JSONObject.toAppReleaseInfo(): AppReleaseInfo? {
     if (versionTag.isBlank() || releaseUrl.isBlank()) return null
 
     val assets = optJSONArray("assets")
-    val downloadUrl = if (assets != null) pickApkAssetUrl(assets) else null
+    val apk = if (assets != null) pickApkAsset(assets) else null
 
     return AppReleaseInfo(
         versionTag,
         releaseUrl,
         RemoteVersionSource.Release,
-        downloadUrl,
+        apk?.url,
+        apkFileName = apk?.name,
+        checksumsUrl = if (assets != null) pickChecksumsUrl(assets) else null,
         releaseNotes = optString("body").trim(),
         isPrerelease = optBoolean("prerelease"),
     )
@@ -402,7 +421,93 @@ sealed class DownloadState {
     data class Error(val message: String) : DownloadState()
 }
 
-fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): Flow<DownloadState> = flow {
+private val SHA256_HEX = Regex("[0-9a-f]{64}")
+
+/**
+ * Достаёт из SHA256SUMS.txt сумму для конкретного файла релиза.
+ *
+ * Формат строки — как у coreutils: сумма, разделитель, имя. CI собирает файл из
+ * каталога dist, поэтому имена идут с префиксом `./`; режим --binary пометил бы
+ * имя звёздочкой. Имя сравнивается целиком, а не по вхождению: иначе подошла бы
+ * строка любого файла, чьё имя лишь оканчивается на искомое.
+ */
+internal fun expectedSha256(sumsText: String, apkFileName: String): String? {
+    val wanted = apkFileName.trim().substringAfterLast('/')
+    if (wanted.isEmpty()) return null
+    for (rawLine in sumsText.lineSequence()) {
+        val line = rawLine.trim()
+        val separator = line.indexOfFirst { it == ' ' || it == '\t' }
+        if (separator <= 0) continue
+        val hash = line.substring(0, separator).lowercase()
+        if (!SHA256_HEX.matches(hash)) continue
+        val name = line.substring(separator).trim().removePrefix("*").trim()
+        if (name.substringAfterLast('/') == wanted) return hash
+    }
+    return null
+}
+
+/**
+ * Сравнивает ожидаемую сумму с фактической. Возвращает null, если всё сошлось.
+ *
+ * Отсутствие ожидаемой суммы — тоже отказ: молча ставить непроверенный APK
+ * значит оставить проверку только на бумаге, ведь тому, кто способен подменить
+ * файл, достаточно убрать SHA256SUMS.txt из ответа. Ручная загрузка со страницы
+ * релиза остаётся доступной.
+ */
+internal fun checksumProblem(expected: String?, actual: String): String? {
+    if (expected.isNullOrBlank()) {
+        return "Не удалось получить контрольную сумму из релиза — установка отменена. " +
+            "Скачайте APK со страницы релиза вручную."
+    }
+    if (!expected.equals(actual, ignoreCase = true)) {
+        return "Контрольная сумма не совпала — файл повреждён или подменён.\n" +
+            "ожидалась: ${expected.lowercase()}\n" +
+            "получена: ${actual.lowercase()}"
+    }
+    return null
+}
+
+internal fun sha256OfFile(file: File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            digest.update(buffer, 0, read)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+/**
+ * Сверяет объём скачанного с объявленным. Возвращает null, если файл целый,
+ * иначе — готовое сообщение для UI.
+ *
+ * Content-Length присылают не всегда (chunked): [HttpURLConnection.getContentLengthLong]
+ * отдаёт тогда -1, сверять нечего — иначе проверка заваливала бы каждую такую
+ * загрузку. Остаётся лишь убедиться, что файл не пуст.
+ */
+internal fun incompleteDownloadMessage(expectedBytes: Long, receivedBytes: Long): String? {
+    if (receivedBytes <= 0L) {
+        return "Файл обновления пуст: сервер не прислал ни одного байта"
+    }
+    if (expectedBytes <= 0L) {
+        return null // размер неизвестен — сверять не с чем
+    }
+    if (receivedBytes != expectedBytes) {
+        return "Файл обновления скачан не полностью: $receivedBytes из $expectedBytes байт"
+    }
+    return null
+}
+
+fun downloadUpdate(
+    context: Context,
+    downloadUrl: String,
+    versionTag: String,
+    apkFileName: String?,
+    checksumsUrl: String?,
+): Flow<DownloadState> = flow {
     emit(DownloadState.Downloading(0f))
     var conn: HttpURLConnection? = null
     try {
@@ -427,7 +532,7 @@ fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): F
             return@flow
         }
         
-        val totalBytes = conn.contentLength.toLong()
+        val totalBytes = conn.contentLengthLong
         val inputStream = conn.inputStream
         val outputStream = FileOutputStream(apkFile)
         
@@ -456,6 +561,31 @@ fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): F
             }
         }
         
+        // Цикл выше выходит по -1 из любой причины, включая оборванное на
+        // середине соединение. Без этой сверки обрезанный APK уезжает
+        // установщику как готовый, и система отвечает невнятным
+        // «Приложение не установлено».
+        val incomplete = incompleteDownloadMessage(totalBytes, downloadedBytes)
+        if (incomplete != null) {
+            apkFile.delete()
+            emit(DownloadState.Error(incomplete))
+            return@flow
+        }
+
+        val expected = if (apkFileName != null && checksumsUrl != null) {
+            fetchHttpText(checksumsUrl, CHECKSUMS_ASSET_NAME, "text/plain")
+                ?.let { expectedSha256(it, apkFileName) }
+        } else {
+            null
+        }
+        val checksumIssue = checksumProblem(expected, sha256OfFile(apkFile))
+        if (checksumIssue != null) {
+            apkFile.delete()
+            Log.w(UPDATE_LOG_TAG, "[WARN] Update download: $checksumIssue")
+            emit(DownloadState.Error(checksumIssue))
+            return@flow
+        }
+
         emit(DownloadState.Finished(apkFile))
     } catch (e: Exception) {
         emit(DownloadState.Error(e.message ?: "Unknown error"))
