@@ -18,13 +18,38 @@ data class ParsedRemoteSubscription(
     val version: Int = 0
 )
 
+/**
+ * Проверяет адрес подписки. Возвращает null, если адрес годен, иначе — готовое
+ * сообщение для UI.
+ *
+ * Разрешён только https. По подписке приезжает список [ConnectionProfile], а в
+ * нём `peer` и `password` — то есть через какой сервер и с каким паролем пойдёт
+ * весь трафик. По открытому каналу это ответ, который подменяют: туннель уводят
+ * через себя, а пользователь ничего не замечает.
+ *
+ * Схему определяет только начало строки: `http://evil/?u=https://ok` — открытый
+ * адрес, сколько бы «https» ни встречалось дальше.
+ */
+internal fun subscriptionUrlProblem(url: String): String? {
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) {
+        return "Адрес подписки не указан."
+    }
+    if (!trimmed.startsWith("https://", ignoreCase = true)) {
+        return "Адрес подписки должен начинаться с https://. По подписке приезжают адрес " +
+            "сервера и пароль, поэтому тянуть её по открытому каналу нельзя: тот, кто видит " +
+            "трафик, подменит профили и уведёт туннель через себя."
+    }
+    return null
+}
+
 object SubscriptionImport {
 
     suspend fun fetch(url: String): Result<ParsedRemoteSubscription> = withContext(Dispatchers.IO) {
         try {
             val trimmed = url.trim()
-            if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
-                return@withContext Result.failure(IllegalArgumentException("Адрес подписки должен начинаться с http:// или https://"))
+            subscriptionUrlProblem(trimmed)?.let { problem ->
+                return@withContext Result.failure(IllegalArgumentException(problem))
             }
             val conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 20_000
