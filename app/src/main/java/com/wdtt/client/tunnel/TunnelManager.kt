@@ -70,8 +70,6 @@ object TunnelManager {
     @Volatile
     private var preserveVpnDuringReconnect = false
 
-    private const val STALE_STATS_MS = 90_000L
-    private const val HEALTH_CHECK_GRACE_MS = 120_000L
     private const val MIN_RECONNECT_INTERVAL_MS = 10_000L
     private var activeHashIndex = 0 // 0: primary, 1: secondary
     private var currentParams: TunnelParams? = null
@@ -1263,62 +1261,77 @@ object TunnelManager {
             delay(10_000) // Даём 10 сек на старт
             while (isActive && running.value) {
                 val proc = process
-                if (proc == null || !proc.isAlive) {
-                    // Go-процесс мёртв! применяем экспоненциальный бэкофф перед перезапуском
-                    val backoffMs = min(maxRestartBackoffSec * 1000L, (1000.0 * 2.0.pow(restartAttempts.toDouble())).toLong())
-                    updateLog("watchdog", "⚠ Процесс упал. Перезапуск... (попытка ${restartAttempts + 1}, задержка ${backoffMs / 1000}s)", 50, true)
-                    activeWorkers.value = 0
-                    forceRegenerateUA = true
-                    delay(backoffMs)
-                    if (running.value) {
-                        restartAttempts = (restartAttempts + 1).coerceAtMost(6)
-                        reconnectAll("процесс упал")
+                val now = System.currentTimeMillis()
+                val snapshot = WatchdogSnapshot(
+                    processAlive = proc != null && proc.isAlive,
+                    activeWorkers = activeWorkers.value,
+                    zeroWorkersSince = zeroWorkersSince,
+                    restartAttempts = restartAttempts,
+                    maxRestartBackoffSec = maxRestartBackoffSec,
+                    wrapAuthTimeoutCount = wrapAuthTimeoutCount,
+                    processStartedAtMs = processStartedAtMs,
+                    lastActiveAtMs = lastActiveAtMs,
+                    lastStatsReceivedAtMs = lastStatsReceivedAtMs,
+                    captchaPending = ManlCaptchaWebViewManager.isCaptchaPending,
+                )
+                val action = decideWatchdogAction(snapshot, now)
+
+                // Счётчики живого процесса. Упавший процесс их не трогает: его
+                // ветка читает restartAttempts, чтобы отсчитать бэкофф.
+                if (snapshot.processAlive) {
+                    if (snapshot.activeWorkers <= 0) {
+                        // Детекция зомби: процесс жив, но 0 воркеров
+                        if (zeroWorkersSince == 0L) {
+                            zeroWorkersSince = now
+                        }
+                    } else {
+                        zeroWorkersSince = 0L
+                        // Успешная активность — сбрасываем счётчик попыток рестарта
+                        restartAttempts = 0
                     }
-                    return@launch // startWatchdog будет перезапущен из start()
                 }
 
-                // Детекция зомби: процесс жив, но 0 воркеров
-                val workers = activeWorkers.value
-                if (workers <= 0) {
-                    if (zeroWorkersSince == 0L) {
-                        zeroWorkersSince = System.currentTimeMillis()
-                    } else if (
-                        wrapAuthTimeoutCount >= 3 &&
-                        processStartedAtMs > 0L &&
-                        System.currentTimeMillis() - processStartedAtMs > 30_000 &&
-                        lastActiveAtMs == 0L &&
-                        !ManlCaptchaWebViewManager.isCaptchaPending
-                    ) {
-                        handleCriticalError("\uD83D\uDD12 Неверный пароль подключения или несовместимый WRAP. Воркеры остановлены.")
-                        return@launch
-                    } else if (System.currentTimeMillis() - zeroWorkersSince > 90_000 && !ManlCaptchaWebViewManager.isCaptchaPending) {
-                        updateLog("watchdog", "⚠ Зомби-процесс (0 воркеров 90с). Перезапуск...", 50, true)
+                when (action) {
+                    is WatchdogAction.RestartAfterBackoff -> {
+                        // Go-процесс мёртв! бэкофф перед перезапуском уже посчитан
+                        val backoffMs = action.backoffMs
+                        updateLog("watchdog", "⚠ Процесс упал. Перезапуск... (попытка ${restartAttempts + 1}, задержка ${backoffMs / 1000}s)", 50, true)
+                        activeWorkers.value = 0
                         forceRegenerateUA = true
-                        reconnectAll("зомби-процесс")
-                        return@launch
+                        delay(backoffMs)
+                        if (running.value) {
+                            restartAttempts = (restartAttempts + 1).coerceAtMost(6)
+                            reconnectAll("процесс упал")
+                        }
+                        return@launch // startWatchdog будет перезапущен из start()
                     }
-                } else {
-                    zeroWorkersSince = 0L
-                    // Успешная активность — сбрасываем счётчик попыток рестарта
-                    restartAttempts = 0
 
-                    val now = System.currentTimeMillis()
-                    if (
-                        processStartedAtMs > 0L &&
-                        now - processStartedAtMs > HEALTH_CHECK_GRACE_MS &&
-                        lastStatsReceivedAtMs > 0L &&
-                        now - lastStatsReceivedAtMs > STALE_STATS_MS &&
-                        !ManlCaptchaWebViewManager.isCaptchaPending
-                    ) {
-                        updateLog(
-                            "health_stale",
-                            "⚠ Нет статистики от воркеров ${STALE_STATS_MS / 1000}с — переподключение...",
-                            50,
-                            true
-                        )
-                        reconnectAll("зависшее соединение")
+                    is WatchdogAction.Fatal -> {
+                        handleCriticalError(action.message)
                         return@launch
                     }
+
+                    is WatchdogAction.Reconnect -> when (action.reason) {
+                        WatchdogReconnectReason.ZOMBIE_PROCESS -> {
+                            updateLog("watchdog", "⚠ Зомби-процесс (0 воркеров 90с). Перезапуск...", 50, true)
+                            forceRegenerateUA = true
+                            reconnectAll("зомби-процесс")
+                            return@launch
+                        }
+
+                        WatchdogReconnectReason.STALE_STATS -> {
+                            updateLog(
+                                "health_stale",
+                                "⚠ Нет статистики от воркеров ${STALE_STATS_MS / 1000}с — переподключение...",
+                                50,
+                                true
+                            )
+                            reconnectAll("зависшее соединение")
+                            return@launch
+                        }
+                    }
+
+                    WatchdogAction.Wait -> Unit
                 }
 
                 delay(5_000)
@@ -2119,6 +2132,112 @@ object TunnelManager {
             else -> null
         }
     }
+}
+
+// ==================== РЕШЕНИЯ WATCHDOG ====================
+
+// Watchdog крутится в корутине рядом с живым процессом, поэтому проверить его
+// «как есть» нечем: нужен реальный Go-процесс и часы. Сами решения от этого не
+// зависят — они выводятся из снимка состояния и текущего времени, поэтому
+// вынесены в чистую функцию decideWatchdogAction, а всё, что меняет состояние
+// (логи, задержки, счётчики, переподключение), осталось в startWatchdog.
+
+/** Столько молчат воркеры, прежде чем соединение считается зависшим. */
+internal const val STALE_STATS_MS = 90_000L
+
+/** Льготное время после старта процесса: до него молчание воркеров нормально. */
+internal const val HEALTH_CHECK_GRACE_MS = 120_000L
+
+/** Снимок состояния туннеля на один тик watchdog. Время передаётся отдельно. */
+internal data class WatchdogSnapshot(
+    /** Go-процесс существует и ещё не завершился. */
+    val processAlive: Boolean,
+    val activeWorkers: Int,
+    /** Момент, когда воркеров стало 0; 0L — ещё не зафиксирован. */
+    val zeroWorkersSince: Long,
+    val restartAttempts: Int,
+    val maxRestartBackoffSec: Int,
+    val wrapAuthTimeoutCount: Int,
+    /** Момент старта текущего процесса; 0L — процесс ещё не стартовал. */
+    val processStartedAtMs: Long,
+    /** Момент последней активности воркеров; 0L — активности не было ни разу. */
+    val lastActiveAtMs: Long,
+    /** Момент последней полученной статистики; 0L — статистики не было. */
+    val lastStatsReceivedAtMs: Long,
+    /** Открыта капча: воркеров нет и статистики нет законно, трогать туннель нельзя. */
+    val captchaPending: Boolean,
+)
+
+/** Причина переподключения — она же попадает человеку в лог. */
+internal enum class WatchdogReconnectReason {
+    /** Процесс жив, но воркеров нет уже слишком долго. */
+    ZOMBIE_PROCESS,
+
+    /** Воркеры есть, но статистика от них перестала приходить. */
+    STALE_STATS,
+}
+
+/** Что watchdog делает по итогам тика. */
+internal sealed interface WatchdogAction {
+    /** Ничего не решено — ждём следующего тика. */
+    data object Wait : WatchdogAction
+
+    /** Процесс упал: выждать backoffMs и переподключиться. */
+    data class RestartAfterBackoff(val backoffMs: Long) : WatchdogAction
+
+    /** Процесс жив, но туннель не работает — переподключение. */
+    data class Reconnect(val reason: WatchdogReconnectReason) : WatchdogAction
+
+    /** Дальше пытаться бессмысленно: показать сообщение и остановиться. */
+    data class Fatal(val message: String) : WatchdogAction
+}
+
+/** Текст фатальной ошибки: сам туннель этим уже не починить, нужен человек. */
+internal const val WATCHDOG_WRAP_AUTH_MESSAGE =
+    "\uD83D\uDD12 Неверный пароль подключения или несовместимый WRAP. Воркеры остановлены."
+
+internal fun decideWatchdogAction(snapshot: WatchdogSnapshot, nowMs: Long): WatchdogAction {
+    if (!snapshot.processAlive) {
+        // Go-процесс мёртв! применяем экспоненциальный бэкофф перед перезапуском
+        val backoffMs = min(
+            snapshot.maxRestartBackoffSec * 1000L,
+            (1000.0 * 2.0.pow(snapshot.restartAttempts.toDouble())).toLong(),
+        )
+        return WatchdogAction.RestartAfterBackoff(backoffMs)
+    }
+
+    // Детекция зомби: процесс жив, но 0 воркеров
+    if (snapshot.activeWorkers <= 0) {
+        if (snapshot.zeroWorkersSince == 0L) {
+            // Момент только фиксируется вызывающим кодом, решать пока нечего
+            return WatchdogAction.Wait
+        }
+        if (
+            snapshot.wrapAuthTimeoutCount >= 3 &&
+            snapshot.processStartedAtMs > 0L &&
+            nowMs - snapshot.processStartedAtMs > 30_000 &&
+            snapshot.lastActiveAtMs == 0L &&
+            !snapshot.captchaPending
+        ) {
+            return WatchdogAction.Fatal(WATCHDOG_WRAP_AUTH_MESSAGE)
+        }
+        if (nowMs - snapshot.zeroWorkersSince > 90_000 && !snapshot.captchaPending) {
+            return WatchdogAction.Reconnect(WatchdogReconnectReason.ZOMBIE_PROCESS)
+        }
+        return WatchdogAction.Wait
+    }
+
+    if (
+        snapshot.processStartedAtMs > 0L &&
+        nowMs - snapshot.processStartedAtMs > HEALTH_CHECK_GRACE_MS &&
+        snapshot.lastStatsReceivedAtMs > 0L &&
+        nowMs - snapshot.lastStatsReceivedAtMs > STALE_STATS_MS &&
+        !snapshot.captchaPending
+    ) {
+        return WatchdogAction.Reconnect(WatchdogReconnectReason.STALE_STATS)
+    }
+
+    return WatchdogAction.Wait
 }
 
 data class TunnelParams(
