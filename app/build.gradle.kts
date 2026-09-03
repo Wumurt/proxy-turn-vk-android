@@ -170,6 +170,24 @@ android {
             jniLibs.setSrcDirs(listOf("src/main/jniLibs"))
         }
     }
+
+    testOptions {
+        unitTests {
+            // Нужно Robolectric: без ресурсов он не поднимет Application и
+            // не отдаст Context.
+            isIncludeAndroidResources = true
+        }
+    }
+}
+
+// Юнит-тесты гоняем на той же Java, что и CI (17). Без этого локальный прогон
+// идёт на системной JDK — а Robolectric инструментирует байт-код и спотыкается
+// о классы новее, чем понимает его ASM. Расхождение «у меня работает» тут
+// стоит дороже, чем явное закрепление версии.
+tasks.withType<Test>().configureEach {
+    javaLauncher.set(
+        javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) }
+    )
 }
 
 tasks.register<Exec>("buildNativeLibs") {
@@ -237,4 +255,10 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     testImplementation("junit:junit:4.13.2")
+    // Robolectric поднимает Android в JVM: код, которому нужен Context
+    // (сторы на DataStore, загрузка обновлений), проверяется без эмулятора.
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core:1.6.1")
+    // Виртуальное время: watchdog ждёт минутами, тест не должен.
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
 }
