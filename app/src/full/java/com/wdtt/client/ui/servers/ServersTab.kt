@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.People
@@ -69,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wdtt.client.ManagedServer
+import com.wdtt.client.KnownHostsStore
 import com.wdtt.client.ServersStore
 import kotlinx.coroutines.launch
 
@@ -257,6 +259,16 @@ private fun ServerOverviewScreen(
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val sshPort = server.sshPort.toIntOrNull() ?: 22
+    var showForgetHostKey by remember { mutableStateOf(false) }
+    var storedHostKey by remember(server.id) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(server.id, server.ip, sshPort) {
+        storedHostKey = KnownHostsStore(context).fingerprint(server.ip, sshPort)
+    }
+
     Column(
         modifier = Modifier.fillMaxSize(),
     ) {
@@ -401,7 +413,45 @@ private fun ServerOverviewScreen(
                     onClick = onOpenDeploy,
                 )
             }
+            if (!storedHostKey.isNullOrBlank()) {
+                item {
+                    ServerActionCard(
+                        icon = Icons.Filled.VpnKey,
+                        title = "Принять новый ключ хоста",
+                        description = "Нужно, если сервер переустановлен и деплой отклоняет его ключ",
+                        onClick = { showForgetHostKey = true },
+                    )
+                }
+            }
         }
+    }
+
+    if (showForgetHostKey) {
+        AlertDialog(
+            onDismissRequest = { showForgetHostKey = false },
+            title = { Text("Забыть SSH-ключ хоста?") },
+            text = {
+                Text(
+                    "Запомненный ключ ${server.ip}:$sshPort будет удалён, и при следующем " +
+                        "подключении приложение запомнит тот, который предъявит сервер.\n\n" +
+                        "Сейчас запомнен:\n${storedHostKey.orEmpty()}\n\n" +
+                        "Делайте это только если вы сами переустановили сервер. Если нет — " +
+                        "смена ключа означает, что соединение перехвачено."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showForgetHostKey = false
+                    scope.launch {
+                        KnownHostsStore(context).forget(server.ip, sshPort)
+                        storedHostKey = ""
+                    }
+                }) { Text("Забыть") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showForgetHostKey = false }) { Text("Отмена") }
+            },
+        )
     }
 }
 

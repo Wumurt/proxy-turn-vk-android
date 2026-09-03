@@ -37,9 +37,16 @@ import android.widget.Toast
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
+import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
+import com.jcraft.jsch.UserInfo
 import com.wdtt.client.DeployManager
+import com.wdtt.client.HostKeyVerdict
+import com.wdtt.client.KnownHostsStore
+import com.wdtt.client.hostKeyVerdict
+import com.wdtt.client.sshKeyFingerprint
 import com.wdtt.client.DeploySession
 import com.wdtt.client.ServerBinary
 import com.wdtt.client.ManagedServer
@@ -918,6 +925,7 @@ fun DeployScreen(initialServerId: String?, onBack: () -> Unit) {
                         try {
                             DeployManager.startDeploy()
                             performUninstall(
+                                context = context,
                                 host = ip,
                                 user = effectiveLogin,
                                 port = sshPort.toIntOrNull() ?: 22,
@@ -1249,11 +1257,76 @@ private class SSHClient(private val session: Session, private val pass: String) 
     }
 }
 
-private fun createSSHSession(host: String, user: String, port: Int, auth: SshAuth): Session {
+/** Подключение вместе с отпечатком ключа, который предъявил хост. */
+internal class SshConnection(val session: Session, val hostKeyFingerprint: String)
+
+/**
+ * Хост предъявил не тот ключ, что был запомнен. Отличить переустановку сервера
+ * от подмены автоматически нельзя, поэтому решение оставляем пользователю.
+ */
+internal class HostKeyChangedException(message: String) : Exception(message)
+
+private fun hostKeyChangedMessage(expected: String, actual: String): String =
+    "ключ хоста изменился.\nбыл:  ${expected.trim()}\nстал: ${actual.trim()}\n" +
+        "Если сервер переустановлен — «Принять новый ключ хоста» в карточке сервера. " +
+        "Если нет — соединение перехвачено, деплой отменён."
+
+/**
+ * TOFU: неизвестный хост запоминается при первом подключении, дальше ключ
+ * обязан совпадать. Первый деплой это не защищает — противник, уже стоящий на
+ * пути в тот момент, станет запомненным «настоящим» хостом.
+ *
+ * При [HostKeyVerdict.FirstContact] обязаны вернуть OK: со
+ * StrictHostKeyChecking=yes всё, кроме OK, JSch превращает в отказ, и первое
+ * подключение было бы невозможно.
+ */
+internal class TofuHostKeyRepository(private val expected: String) : HostKeyRepository {
+    @Volatile
+    var observed: String = ""
+        private set
+
+    @Volatile
+    var changed: Boolean = false
+        private set
+
+    // Возвращаем код, а не бросаем исключение: JSch со StrictHostKeyChecking=yes
+    // на CHANGED сам бросит JSchException("HostKey has been changed"), и полагаться
+    // на то, как он обойдётся с чужим исключением, не приходится.
+    override fun check(host: String?, key: ByteArray): Int {
+        val fingerprint = sshKeyFingerprint(key)
+        observed = fingerprint
+        return when (hostKeyVerdict(expected, fingerprint)) {
+            HostKeyVerdict.FirstContact, HostKeyVerdict.Trusted -> HostKeyRepository.OK
+            HostKeyVerdict.Changed -> {
+                changed = true
+                HostKeyRepository.CHANGED
+            }
+        }
+    }
+
+    // Запоминаем сами, после успешного подключения: JSch со strict=yes сюда
+    // не заходит, а решать, что сохранять, должен вызывающий.
+    override fun add(hostkey: HostKey?, ui: UserInfo?) = Unit
+    override fun remove(host: String?, type: String?) = Unit
+    override fun remove(host: String?, type: String?, key: ByteArray?) = Unit
+    override fun getKnownHostsRepositoryID(): String = "qwdtt-known-hosts"
+    override fun getHostKey(): Array<HostKey> = emptyArray()
+    override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
+}
+
+private fun createSSHSession(
+    host: String,
+    user: String,
+    port: Int,
+    auth: SshAuth,
+    expectedHostKey: String,
+): SshConnection {
     val authMode = if (auth.usesKey) "SSH-ключ" else "пароль"
     TunnelManager.addDeployLog("SSH $user@$host:$port ($authMode)…")
+    val hostKeys = TofuHostKeyRepository(expectedHostKey)
     try {
         val jsch = JSch()
+        jsch.hostKeyRepository = hostKeys
         if (auth.usesKey) {
             val keyBytes = auth.privateKey.toByteArray(Charsets.UTF_8)
             val passphraseBytes = auth.keyPassphrase.takeIf { it.isNotBlank() }?.toByteArray(Charsets.UTF_8)
@@ -1264,7 +1337,9 @@ private fun createSSHSession(host: String, user: String, port: Int, auth: SshAut
             session.setPassword(auth.password)
         }
         session.setConfig(Properties().apply {
-            put("StrictHostKeyChecking", "no")
+            // Проверку ведёт TofuHostKeyRepository выше; "yes" нужен, чтобы JSch
+            // отказывал на всём, что репозиторий не признал своим.
+            put("StrictHostKeyChecking", "yes")
             put("ServerAliveInterval", "10")
             put("ServerAliveCountMax", "6")
             put("ConnectTimeout", "15000")
@@ -1275,8 +1350,15 @@ private fun createSSHSession(host: String, user: String, port: Int, auth: SshAut
         })
         session.connect(20000)
         TunnelManager.addDeployLog("SSH подключено")
-        return session
+        return SshConnection(session, hostKeys.observed)
     } catch (e: Exception) {
+        if (hostKeys.changed) {
+            // Сообщение длиннее 160 символов и обрезке не подлежит: в нём оба
+            // отпечатка и то, что делать дальше.
+            val message = hostKeyChangedMessage(expectedHostKey, hostKeys.observed)
+            DeployManager.writeError("SSH: $message")
+            throw HostKeyChangedException(message)
+        }
         val msg = e.message?.take(160) ?: e.javaClass.simpleName
         DeployManager.writeError("SSH не удалось: $msg")
         throw e
@@ -1333,9 +1415,16 @@ private suspend fun performDeploy(
     val botTokenFile = File(context.cacheDir, "wdtt-bot.token")
     try {
         onProgress(0.02f, "Подключение...")
-        session = createSSHSession(host, user, port, sshAuth)
-        DeployManager.activeSession = DeploySession { session.disconnect() }
-        val ssh = SSHClient(session, sshAuth.sudoPassword)
+        val knownHosts = KnownHostsStore(context)
+        val expectedHostKey = knownHosts.fingerprint(host, port)
+        val connection = createSSHSession(host, user, port, sshAuth, expectedHostKey)
+        session = connection.session
+        if (expectedHostKey.isBlank() && connection.hostKeyFingerprint.isNotBlank()) {
+            knownHosts.remember(host, port, connection.hostKeyFingerprint)
+            TunnelManager.addDeployLog("SSH ключ хоста запомнен: ${connection.hostKeyFingerprint}")
+        }
+        DeployManager.activeSession = DeploySession { connection.session.disconnect() }
+        val ssh = SSHClient(connection.session, sshAuth.sudoPassword)
 
         onProgress(0.05f, "Подготовка файлов...")
         val dnsServers = "${if(dns1.isNotBlank()) dns1 else "1.1.1.1"}${if(dns2.isNotBlank()) ",$dns2" else ""}"
@@ -1500,6 +1589,7 @@ internal suspend fun performMultiDeploy(
 // ==================== Uninstall ====================
 
 private suspend fun performUninstall(
+    context: Context,
     host: String, user: String, port: Int,
     sshAuth: SshAuth,
     dtlsPort: Int, wgPort: Int,
@@ -1508,9 +1598,16 @@ private suspend fun performUninstall(
     var session: Session? = null
     try {
         onProgress(0.05f, "Подключение...")
-        session = createSSHSession(host, user, port, sshAuth)
-        DeployManager.activeSession = DeploySession { session.disconnect() }
-        val ssh = SSHClient(session, sshAuth.sudoPassword)
+        val knownHosts = KnownHostsStore(context)
+        val expectedHostKey = knownHosts.fingerprint(host, port)
+        val connection = createSSHSession(host, user, port, sshAuth, expectedHostKey)
+        session = connection.session
+        if (expectedHostKey.isBlank() && connection.hostKeyFingerprint.isNotBlank()) {
+            knownHosts.remember(host, port, connection.hostKeyFingerprint)
+            TunnelManager.addDeployLog("SSH ключ хоста запомнен: ${connection.hostKeyFingerprint}")
+        }
+        DeployManager.activeSession = DeploySession { connection.session.disconnect() }
+        val ssh = SSHClient(connection.session, sshAuth.sudoPassword)
 
         onProgress(0.15f, "Остановка сервиса...")
         ssh.exec(
