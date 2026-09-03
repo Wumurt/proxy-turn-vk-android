@@ -55,6 +55,16 @@ jobs:
       - name: Install Android SDK packages
         run: sdkmanager "platforms;android-35" "build-tools;36.0.0" "ndk;27.2.12479018"
 
+      # Тесты до подписи и сборки: релиз, уехавший с красными тестами, дороже
+      # лишних двух минут здесь. Нативные библиотеки юнит-тестам не нужны.
+      - name: Run tests
+        run: |
+          go vet ./server/
+          go test -count=1 ./server/
+          (cd go_client && go vet ./... && go test -count=1 ./...)
+          ./gradlew :app:testFullDebugUnitTest :app:testLiteDebugUnitTest \
+            -x buildNativeLibs --no-daemon
+
       - name: Prepare signing key
         shell: bash
         env:

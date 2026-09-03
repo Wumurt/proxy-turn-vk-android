@@ -1,0 +1,107 @@
+# Тесты на каждый push и pull request. Отдельно от сборки APK намеренно:
+# работа лёгкая (NDK и кросс-компиляция Go под Android тестам не нужны, см.
+# "-x buildNativeLibs"), поэтому её можно гонять часто и на master, куда
+# android-debug.yml не смотрит вовсе.
+name: Tests
+
+on:
+  push:
+    branches:
+      - master
+      - develop
+  pull_request:
+    branches:
+      - master
+      - develop
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  go-tests:
+    name: Go tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: |
+            go.sum
+            go_client/go.sum
+
+      # Сервер и клиент — отдельные модули с отдельными go.sum, поэтому и
+      # проверяются отдельно.
+      - name: Server module
+        run: |
+          go vet ./server/
+          go test -count=1 ./server/
+
+      - name: Client module
+        working-directory: go_client
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      # Replay-окно и downlink-воркеры работают из нескольких горутин, гонки
+      # здесь дороже стоимости отдельного прогона.
+      - name: Race detector
+        run: |
+          go test -race -count=1 ./server/
+          cd go_client && go test -race -count=1 ./...
+
+      - name: Formatting
+        run: |
+          unformatted="$(gofmt -l server go_client)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt хочет переформатировать:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+  android-tests:
+    name: Android unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      # NDK не ставим: юнит-тестам нативные библиотеки не нужны, а его загрузка
+      # заняла бы больше времени, чем сами тесты.
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;36.0.0"
+
+      - name: Unit tests
+        run: ./gradlew :app:testFullDebugUnitTest :app:testLiteDebugUnitTest -x buildNativeLibs --no-daemon
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-test-reports
+          path: |
+            app/build/reports/tests/
+            app/build/test-results/
+          retention-days: 7
