@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -1257,66 +1258,53 @@ object TunnelManager {
     private fun startWatchdog(context: Context, params: TunnelParams) {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
-            var zeroWorkersSince = 0L
-            delay(10_000) // Даём 10 сек на старт
-            while (isActive && running.value) {
-                val proc = process
-                val now = System.currentTimeMillis()
-                val snapshot = WatchdogSnapshot(
-                    processAlive = proc != null && proc.isAlive,
-                    activeWorkers = activeWorkers.value,
-                    zeroWorkersSince = zeroWorkersSince,
-                    restartAttempts = restartAttempts,
-                    maxRestartBackoffSec = maxRestartBackoffSec,
-                    wrapAuthTimeoutCount = wrapAuthTimeoutCount,
-                    processStartedAtMs = processStartedAtMs,
-                    lastActiveAtMs = lastActiveAtMs,
-                    lastStatsReceivedAtMs = lastStatsReceivedAtMs,
-                    captchaPending = ManlCaptchaWebViewManager.isCaptchaPending,
-                )
-                val action = decideWatchdogAction(snapshot, now)
+            runWatchdogLoop(object : WatchdogHost {
+                override fun isRunning(): Boolean = running.value
 
-                // Счётчики живого процесса. Упавший процесс их не трогает: его
-                // ветка читает restartAttempts, чтобы отсчитать бэкофф.
-                if (snapshot.processAlive) {
-                    if (snapshot.activeWorkers <= 0) {
-                        // Детекция зомби: процесс жив, но 0 воркеров
-                        if (zeroWorkersSince == 0L) {
-                            zeroWorkersSince = now
-                        }
-                    } else {
-                        zeroWorkersSince = 0L
-                        // Успешная активность — сбрасываем счётчик попыток рестарта
-                        restartAttempts = 0
+                override fun nowMs(): Long = System.currentTimeMillis()
+
+                override fun snapshot(zeroWorkersSince: Long): WatchdogSnapshot {
+                    val proc = process
+                    return WatchdogSnapshot(
+                        processAlive = proc != null && proc.isAlive,
+                        activeWorkers = activeWorkers.value,
+                        zeroWorkersSince = zeroWorkersSince,
+                        restartAttempts = restartAttempts,
+                        maxRestartBackoffSec = maxRestartBackoffSec,
+                        wrapAuthTimeoutCount = wrapAuthTimeoutCount,
+                        processStartedAtMs = processStartedAtMs,
+                        lastActiveAtMs = lastActiveAtMs,
+                        lastStatsReceivedAtMs = lastStatsReceivedAtMs,
+                        captchaPending = ManlCaptchaWebViewManager.isCaptchaPending,
+                    )
+                }
+
+                // Успешная активность — сбрасываем счётчик попыток рестарта
+                override fun onWorkersRecovered() {
+                    restartAttempts = 0
+                }
+
+                override suspend fun onCrashed(backoffMs: Long) {
+                    updateLog("watchdog", "⚠ Процесс упал. Перезапуск... (попытка ${restartAttempts + 1}, задержка ${backoffMs / 1000}s)", 50, true)
+                    activeWorkers.value = 0
+                    forceRegenerateUA = true
+                    delay(backoffMs)
+                    if (running.value) {
+                        restartAttempts = (restartAttempts + 1).coerceAtMost(6)
+                        reconnectAll("процесс упал")
                     }
                 }
 
-                when (action) {
-                    is WatchdogAction.RestartAfterBackoff -> {
-                        // Go-процесс мёртв! бэкофф перед перезапуском уже посчитан
-                        val backoffMs = action.backoffMs
-                        updateLog("watchdog", "⚠ Процесс упал. Перезапуск... (попытка ${restartAttempts + 1}, задержка ${backoffMs / 1000}s)", 50, true)
-                        activeWorkers.value = 0
-                        forceRegenerateUA = true
-                        delay(backoffMs)
-                        if (running.value) {
-                            restartAttempts = (restartAttempts + 1).coerceAtMost(6)
-                            reconnectAll("процесс упал")
-                        }
-                        return@launch // startWatchdog будет перезапущен из start()
-                    }
+                override suspend fun onFatal(message: String) {
+                    handleCriticalError(message)
+                }
 
-                    is WatchdogAction.Fatal -> {
-                        handleCriticalError(action.message)
-                        return@launch
-                    }
-
-                    is WatchdogAction.Reconnect -> when (action.reason) {
+                override suspend fun onReconnect(reason: WatchdogReconnectReason) {
+                    when (reason) {
                         WatchdogReconnectReason.ZOMBIE_PROCESS -> {
                             updateLog("watchdog", "⚠ Зомби-процесс (0 воркеров 90с). Перезапуск...", 50, true)
                             forceRegenerateUA = true
                             reconnectAll("зомби-процесс")
-                            return@launch
                         }
 
                         WatchdogReconnectReason.STALE_STATS -> {
@@ -1327,15 +1315,10 @@ object TunnelManager {
                                 true
                             )
                             reconnectAll("зависшее соединение")
-                            return@launch
                         }
                     }
-
-                    WatchdogAction.Wait -> Unit
                 }
-
-                delay(5_000)
-            }
+            })
         }
     }
 
@@ -2195,6 +2178,84 @@ internal sealed interface WatchdogAction {
 /** Текст фатальной ошибки: сам туннель этим уже не починить, нужен человек. */
 internal const val WATCHDOG_WRAP_AUTH_MESSAGE =
     "\uD83D\uDD12 Неверный пароль подключения или несовместимый WRAP. Воркеры остановлены."
+
+/** Пауза перед первой проверкой: даём процессу подняться. */
+internal const val WATCHDOG_START_DELAY_MS = 10_000L
+
+/** Период опроса. */
+internal const val WATCHDOG_TICK_MS = 5_000L
+
+/**
+ * Всё, что цикл watchdog берёт у [TunnelManager] и делает с ним. Вынесено в
+ * интерфейс, чтобы сам цикл — задержки, порядок проверок и учёт «сколько уже
+ * нет воркеров» — можно было прогнать на виртуальном времени, не поднимая
+ * Android и не запуская настоящий Go-процесс.
+ */
+internal interface WatchdogHost {
+    fun isRunning(): Boolean
+    fun nowMs(): Long
+
+    /** Снимок состояния; `zeroWorkersSince` цикл ведёт сам и передаёт сюда. */
+    fun snapshot(zeroWorkersSince: Long): WatchdogSnapshot
+
+    fun onWorkersRecovered()
+    suspend fun onCrashed(backoffMs: Long)
+    suspend fun onFatal(message: String)
+    suspend fun onReconnect(reason: WatchdogReconnectReason)
+}
+
+/**
+ * Цикл наблюдения. Любое принятое решение завершает цикл: перезапуск поднимет
+ * watchdog заново из start().
+ */
+internal suspend fun runWatchdogLoop(
+    host: WatchdogHost,
+    startDelayMs: Long = WATCHDOG_START_DELAY_MS,
+    tickMs: Long = WATCHDOG_TICK_MS,
+) {
+    var zeroWorkersSince = 0L
+    delay(startDelayMs)
+    while (currentCoroutineContext().isActive && host.isRunning()) {
+        val now = host.nowMs()
+        val snapshot = host.snapshot(zeroWorkersSince)
+        val action = decideWatchdogAction(snapshot, now)
+
+        // Счётчики живого процесса. Упавший процесс их не трогает: его ветка
+        // читает restartAttempts, чтобы отсчитать бэкофф.
+        if (snapshot.processAlive) {
+            if (snapshot.activeWorkers <= 0) {
+                // Первый тик без воркеров только запоминает момент
+                if (zeroWorkersSince == 0L) {
+                    zeroWorkersSince = now
+                }
+            } else {
+                zeroWorkersSince = 0L
+                host.onWorkersRecovered()
+            }
+        }
+
+        when (action) {
+            is WatchdogAction.RestartAfterBackoff -> {
+                host.onCrashed(action.backoffMs)
+                return
+            }
+
+            is WatchdogAction.Fatal -> {
+                host.onFatal(action.message)
+                return
+            }
+
+            is WatchdogAction.Reconnect -> {
+                host.onReconnect(action.reason)
+                return
+            }
+
+            WatchdogAction.Wait -> Unit
+        }
+
+        delay(tickMs)
+    }
+}
 
 internal fun decideWatchdogAction(snapshot: WatchdogSnapshot, nowMs: Long): WatchdogAction {
     if (!snapshot.processAlive) {
