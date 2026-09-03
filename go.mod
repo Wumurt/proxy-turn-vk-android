@@ -1,4 +1,4 @@
-module wg-turn-client
+module wdtt-server
 
 go 1.26
 
