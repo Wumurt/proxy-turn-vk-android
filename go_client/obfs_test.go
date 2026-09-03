@@ -141,6 +141,27 @@ func TestWrapMatchesReferenceWireFormat(t *testing.T) {
 	}
 }
 
+// goldenPacket freezes the wire format across both Go modules. server/obfs.go
+// carries its own copy of this format and cannot share code with this one, so
+// the same literal is asserted in server/obfs_test.go: if either side drifts,
+// its own test fails. The bytes were produced by a third implementation
+// (Python cryptography), not by either module.
+const goldenPacket = "a06f123411223344deadbeef3b8711a220ecdf2aea4939ddb0f0e052a2ee426b9f7e4de5a7b8548740fd4bc6044d4897b752bf812c18e3dd7121ce6701"
+
+func TestWrapMatchesGoldenPacket(t *testing.T) {
+	cfg := &ObfsConfig{SSRC: 0xdeadbeef, PayloadType: 111, PaddingMax: 0}
+	state := &ObfsState{initSeq: 0x1234, initTs: 0x11223344}
+
+	got, err := obfsWrapPacket(testKey, []byte("nine bytes of DTLS, more or less"), cfg, state)
+	if err != nil {
+		t.Fatalf("obfsWrapPacket: %v", err)
+	}
+	if hex.EncodeToString(got) != goldenPacket {
+		t.Fatalf("wire format drifted from the cross-module golden packet:\n got %s\nwant %s",
+			hex.EncodeToString(got), goldenPacket)
+	}
+}
+
 // The counter drives seq and ts; packet N must land on the fields the format
 // promises, or a peer tracking the same counter decrypts garbage.
 func TestWrapAdvancesSequenceAndTimestampPerPacket(t *testing.T) {
