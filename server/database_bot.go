@@ -288,6 +288,7 @@ type Database struct {
 	BotToken     string                    `json:"-"`
 	Passwords    map[string]*PasswordEntry `json:"passwords"`
 	Devices      map[string]*ClientDevice  `json:"devices"`
+	Templates    map[string]*KeyTemplate   `json:"templates,omitempty"`
 }
 
 var (
@@ -308,6 +309,14 @@ const (
 	// Telegram жёстко режет текст на 4096 символах, а inline-клавиатура здесь
 	// получает по кнопке на каждый пароль. 20 строк — с запасом по обоим лимитам.
 	passwordsPerPage = 20
+	// defaultKeyPorts — стандартные порты ключа: DTLS, WireGuard, локальный TUN.
+	defaultKeyPorts = "56000,56001,9000"
+)
+
+var (
+	errPasswordLimit    = errors.New("password limit reached")
+	errPasswordGenerate = errors.New("failed to generate a unique password")
+	errWrapKey          = errors.New("failed to create WRAP key")
 )
 
 // telegramHTTPClient — общий клиент для вызовов Bot API. Отдельный от клиента
@@ -392,8 +401,88 @@ func sortedPasswordsLocked() []string {
 	return passwords
 }
 
+// nextPasswordLabel подбирает свободное имя «Доступ N». Число записей + 1 —
+// только отправная точка: после удаления доступа такое имя может быть уже
+// занято, а при выпуске пачкой повторы в файле со ссылками не различить.
+// Вызывать под dbMutex.
 func nextPasswordLabel() string {
-	return fmt.Sprintf("Доступ %d", len(db.Passwords)+1)
+	taken := make(map[string]bool, len(db.Passwords))
+	for _, entry := range db.Passwords {
+		if entry != nil {
+			taken[entry.Label] = true
+		}
+	}
+	for n := len(db.Passwords) + 1; ; n++ {
+		if label := fmt.Sprintf("Доступ %d", n); !taken[label] {
+			return label
+		}
+	}
+}
+
+// freePasswordSlotsLocked — сколько ещё ключей можно выпустить до лимита.
+// Вызывать под dbMutex.
+func freePasswordSlotsLocked() int {
+	if free := maxGeneratedPasswords - len(db.Passwords); free > 0 {
+		return free
+	}
+	return 0
+}
+
+// createPasswordLocked выпускает новый ключ доступа и регистрирует его
+// WRAP-ключ. Лимит и уникальность проверяет сам, базу не сохраняет — это
+// делает вызывающий, один раз на всю операцию. Пустой label — имя по
+// умолчанию. Вызывать под dbMutex.
+func createPasswordLocked(days, maxDevices int, ports, vkHash, label string) (string, *PasswordEntry, error) {
+	if len(db.Passwords) >= maxGeneratedPasswords {
+		return "", nil, errPasswordLimit
+	}
+	newPass := ""
+	for i := 0; i < 10; i++ {
+		candidate, err := generatePassword()
+		if err != nil {
+			break
+		}
+		if _, exists := db.Passwords[candidate]; !exists {
+			newPass = candidate
+			break
+		}
+	}
+	if newPass == "" {
+		return "", nil, errPasswordGenerate
+	}
+	if err := serverWrapKeys.AddPassword(newPass); err != nil {
+		return "", nil, errWrapKey
+	}
+	if label == "" {
+		label = nextPasswordLabel()
+	}
+	entry := &PasswordEntry{
+		Label:      label,
+		ExpiresAt:  time.Now().Add(time.Duration(days) * 24 * time.Hour).Unix(),
+		MaxDevices: maxDevices,
+		VkHash:     vkHash,
+		Ports:      ports,
+	}
+	db.Passwords[newPass] = entry
+	return newPass, entry, nil
+}
+
+// qwdttConfigLink — ссылка импорта профиля в qWDTT. Пустой hashes клиент
+// понимает как «брать хеши из своих настроек» (useGlobalHashes), поэтому
+// ключ с заглушкой вместо хеша импортируется и работает как есть.
+func qwdttConfigLink(name, peer, hashes, pass string) string {
+	return fmt.Sprintf("qwdtt://config?name=%s&peer=%s&hashes=%s&workers=9&port=9000&pass=%s",
+		neturl.QueryEscape(name), neturl.QueryEscape(peer), neturl.QueryEscape(hashes), neturl.QueryEscape(pass))
+}
+
+// legacyWdttLink — ссылка формата оригинального WDTT. Испорченная строка
+// портов заменяется стандартной, а не роняет бота на pts[2].
+func legacyWdttLink(peer, ports, pass, hash string) string {
+	pts := strings.Split(ports, ",")
+	if len(pts) != 3 {
+		pts = strings.Split(defaultKeyPorts, ",")
+	}
+	return fmt.Sprintf("wdtt://%s:%s:%s:%s:%s:%s", peer, pts[0], pts[1], pts[2], pass, hash)
 }
 
 var publicIP string = ""
@@ -761,7 +850,7 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 
 	// Устанавливаем команды для синей кнопки Menu
 	go func() {
-		cmds := `{"commands":[{"command":"new","description":"Создать временный пароль"},{"command":"list","description":"Управление доступами"}]}`
+		cmds := `{"commands":[{"command":"new","description":"Создать временный пароль"},{"command":"list","description":"Управление доступами"},{"command":"templates","description":"Шаблоны ключей"},{"command":"batch","description":"Создать ключи по шаблону"}]}`
 		resp, err := http.Post(fmt.Sprintf("https://api.telegram.org/bot%s/setMyCommands", token), "application/json", strings.NewReader(cmds))
 		if err == nil {
 			resp.Body.Close()
@@ -830,6 +919,8 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 				if strings.HasPrefix(data, "viewpass_") {
 					// Просмотр деталей пароля
 					pass := strings.TrimPrefix(data, "viewpass_")
+					// Адрес узнаётся по сети — до захвата базы, а не под ним.
+					srvIP := getPublicIP()
 					dbMutex.Lock()
 					entry, exists := db.Passwords[pass]
 					if !exists || entry == nil {
@@ -837,16 +928,13 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 						sendTelegram(token, adminID, "❌ Пароль не найден", nil)
 						continue
 					}
-					txt := fmt.Sprintf("👤 *Имя:* %s\n🔑 *Пароль:* `%s`\n", passwordEntryLabel(entry, pass, 0), pass)
+					label := passwordEntryLabel(entry, pass, 0)
+					txt := fmt.Sprintf("👤 *Имя:* %s\n🔑 *Пароль:* `%s`\n", label, pass)
+					txt += fmt.Sprintf("🔗 *Быстрая ссылка qWDTT:* `%s`\n", qwdttConfigLink(label, srvIP, entry.VkHash, pass))
 					if entry.VkHash != "" {
-						ports := entry.Ports
-						if ports == "" {
-							ports = "56000,56001,9000"
-						}
-						pts := strings.Split(ports, ",")
-						srvIP := getPublicIP()
-						link := fmt.Sprintf("wdtt://%s:%s:%s:%s:%s:%s", srvIP, pts[0], pts[1], pts[2], pass, entry.VkHash)
-						txt += fmt.Sprintf("🔗 *Быстрая ссылка:* `%s`\n", link)
+						txt += fmt.Sprintf("🔗 *Legacy ссылка:* `%s`\n", legacyWdttLink(srvIP, entry.Ports, pass, entry.VkHash))
+					} else {
+						txt += "🔑 VK хеш: _заглушка — клиент возьмёт хеши из своих настроек_\n"
 					}
 					if entry.IsDeactivated {
 						txt += "🔴 Статус: *ДЕАКТИВИРОВАН*\n"
@@ -1126,6 +1214,9 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 
 				} else if data == "backlist" {
 					sendPasswordList(token, adminID, wgDev)
+
+				} else if strings.HasPrefix(data, "tpldel_") {
+					handleTemplateDelete(token, adminID, strings.TrimPrefix(data, "tpldel_"))
 				}
 			}
 
@@ -1215,14 +1306,8 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 				if targetPassword == "main" {
 					targetPassword = ""
 					srvIP := getPublicIP()
-					pts := strings.Split(tempPorts, ",")
-					link := fmt.Sprintf("wdtt://%s:%s:%s:%s:%s:%s", srvIP, pts[0], pts[1], pts[2], db.MainPassword, hash)
-
-					nameEsc := neturl.QueryEscape(fmt.Sprintf("qWDTT - Main (%s)", srvIP))
-					peerEsc := neturl.QueryEscape(srvIP)
-					hashesEsc := neturl.QueryEscape(hash)
-					passEsc := neturl.QueryEscape(db.MainPassword)
-					qwdttLink := fmt.Sprintf("qwdtt://config?name=%s&peer=%s&hashes=%s&workers=9&port=9000&pass=%s", nameEsc, peerEsc, hashesEsc, passEsc)
+					link := legacyWdttLink(srvIP, tempPorts, db.MainPassword, hash)
+					qwdttLink := qwdttConfigLink(fmt.Sprintf("qWDTT - Main (%s)", srvIP), srvIP, hash, db.MainPassword)
 
 					msgText := fmt.Sprintf("🔗 *Ссылка для главного пароля:*\n`%s`\n\n🔗 *Быстрая ссылка qWDTT:* `%s`", link, qwdttLink)
 					sendTelegram(token, adminID, msgText, nil)
@@ -1244,54 +1329,27 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 				if cleanupExpiredPasswordsLocked(wgDev) > 0 {
 					saveDB()
 				}
-				if len(db.Passwords) >= maxGeneratedPasswords {
+				newPass, newEntry, createErr := createPasswordLocked(tempDays, tempMaxDevs, tempPorts, hash, "")
+				if createErr != nil {
 					dbMutex.Unlock()
-					sendTelegram(token, adminID, fmt.Sprintf("❌ Лимит паролей: максимум %d активных. Удалите ненужный пароль через /list.", maxGeneratedPasswords), nil)
-					continue
-				}
-				newPass := ""
-				for i := 0; i < 10; i++ {
-					candidate, generateErr := generatePassword()
-					if generateErr != nil {
-						break
+					switch {
+					case errors.Is(createErr, errPasswordLimit):
+						sendTelegram(token, adminID, fmt.Sprintf("❌ Лимит паролей: максимум %d активных. Удалите ненужный пароль через /list.", maxGeneratedPasswords), nil)
+					case errors.Is(createErr, errWrapKey):
+						sendTelegram(token, adminID, "❌ Не удалось создать WRAP-ключ для пароля. Повторите /new.", nil)
+					default:
+						sendTelegram(token, adminID, "❌ Не удалось создать уникальный пароль. Повторите /new.", nil)
 					}
-					if _, exists := db.Passwords[candidate]; !exists {
-						newPass = candidate
-						break
-					}
-				}
-				if newPass == "" {
-					dbMutex.Unlock()
-					sendTelegram(token, adminID, "❌ Не удалось создать уникальный пароль. Повторите /new.", nil)
 					continue
-				}
-				if err := serverWrapKeys.AddPassword(newPass); err != nil {
-					dbMutex.Unlock()
-					sendTelegram(token, adminID, "❌ Не удалось создать WRAP-ключ для пароля. Повторите /new.", nil)
-					continue
-				}
-				expiresAt := time.Now().Add(time.Duration(tempDays) * 24 * time.Hour).Unix()
-				newLabel := nextPasswordLabel()
-				db.Passwords[newPass] = &PasswordEntry{
-					Label:      newLabel,
-					ExpiresAt:  expiresAt,
-					MaxDevices: tempMaxDevs,
-					VkHash:     hash,
-					Ports:      tempPorts,
 				}
 				saveDB()
+				newLabel, expiresAt := newEntry.Label, newEntry.ExpiresAt
 				dbMutex.Unlock()
 
 				expDate := time.Unix(expiresAt, 0).Format("02.01.2006")
 				srvIP := getPublicIP()
-				pts := strings.Split(tempPorts, ",")
-				link := fmt.Sprintf("wdtt://%s:%s:%s:%s:%s:%s", srvIP, pts[0], pts[1], pts[2], newPass, hash)
-
-				nameEsc := neturl.QueryEscape(newLabel)
-				peerEsc := neturl.QueryEscape(srvIP)
-				hashesEsc := neturl.QueryEscape(hash)
-				passEsc := neturl.QueryEscape(newPass)
-				qwdttLink := fmt.Sprintf("qwdtt://config?name=%s&peer=%s&hashes=%s&workers=9&port=9000&pass=%s", nameEsc, peerEsc, hashesEsc, passEsc)
+				link := legacyWdttLink(srvIP, tempPorts, newPass, hash)
+				qwdttLink := qwdttConfigLink(newLabel, srvIP, hash, newPass)
 
 				msgText := fmt.Sprintf("👤 Имя: *%s*\n🔑 Новый пароль:\n`%s`\n\n⏰ Действует %d дн. (до %s)\n📱 Лимит: %d устройств\nОжидает первого подключения\n\n🔗 *Быстрая ссылка qWDTT:* `%s`\n\n🔗 *Legacy ссылка:* `%s`", newLabel, newPass, tempDays, expDate, tempMaxDevs, qwdttLink, link)
 				sendTelegram(token, adminID, msgText, nil)
@@ -1310,7 +1368,16 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 			}
 
 			if cmd == "/start" || cmd == "/help" {
-				sendTelegram(token, adminID, "🤖 *qWDTT VPN Manager*\n\n/new — Создать пароль\n/list — Список паролей", nil)
+				sendTelegram(token, adminID, "🤖 *qWDTT VPN Manager*\n\n/new — Создать пароль\n/list — Список паролей\n/templates — Шаблоны ключей\n`/batch <шаблон> <количество>` — Создать ключи по шаблону", nil)
+
+			} else if cmd == "/templates" {
+				sendTemplateList(token, adminID)
+
+			} else if cmd == "/template" || strings.HasPrefix(cmd, "/template ") {
+				handleTemplateCommand(token, adminID, strings.Fields(strings.TrimPrefix(cmd, "/template")))
+
+			} else if cmd == "/batch" || strings.HasPrefix(cmd, "/batch ") {
+				handleBatchCommand(token, adminID, wgDev, strings.Fields(strings.TrimPrefix(cmd, "/batch")))
 
 			} else if strings.HasPrefix(cmd, "/new ") || cmd == "/new" {
 				args := strings.Fields(strings.TrimPrefix(cmd, "/new"))

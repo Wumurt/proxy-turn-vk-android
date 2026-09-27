@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -227,45 +228,17 @@ func handleAdminCreatePassword(w http.ResponseWriter, r *http.Request) {
 	if cleanupExpiredPasswordsLocked(globalWgDev) > 0 {
 		saveDB()
 	}
-	if len(db.Passwords) >= maxGeneratedPasswords {
+	newPass, entry, err := createPasswordLocked(days, maxDevices, ports, vkHash, label)
+	if err != nil {
 		dbMutex.Unlock()
-		writeAdminError(w, http.StatusConflict, fmt.Sprintf("password limit reached (max %d)", maxGeneratedPasswords))
-		return
-	}
-
-	newPass := ""
-	for i := 0; i < 10; i++ {
-		candidate, generateErr := generatePassword()
-		if generateErr != nil {
-			break
+		switch {
+		case errors.Is(err, errPasswordLimit):
+			writeAdminError(w, http.StatusConflict, fmt.Sprintf("password limit reached (max %d)", maxGeneratedPasswords))
+		default:
+			writeAdminError(w, http.StatusInternalServerError, err.Error())
 		}
-		if _, exists := db.Passwords[candidate]; !exists {
-			newPass = candidate
-			break
-		}
-	}
-	if newPass == "" {
-		dbMutex.Unlock()
-		writeAdminError(w, http.StatusInternalServerError, "failed to generate a unique password")
 		return
 	}
-	if err := serverWrapKeys.AddPassword(newPass); err != nil {
-		dbMutex.Unlock()
-		writeAdminError(w, http.StatusInternalServerError, "failed to create WRAP key")
-		return
-	}
-
-	if label == "" {
-		label = nextPasswordLabel()
-	}
-	entry := &PasswordEntry{
-		Label:      label,
-		ExpiresAt:  time.Now().Add(time.Duration(days) * 24 * time.Hour).Unix(),
-		MaxDevices: maxDevices,
-		VkHash:     vkHash,
-		Ports:      ports,
-	}
-	db.Passwords[newPass] = entry
 	saveDB()
 	view := toAdminPasswordView(newPass, entry)
 	dbMutex.Unlock()
