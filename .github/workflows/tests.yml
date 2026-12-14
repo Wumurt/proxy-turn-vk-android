@@ -87,6 +87,8 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       # NDK не ставим: юнит-тестам нативные библиотеки не нужны, а его загрузка
       # заняла бы больше времени, чем сами тесты.
