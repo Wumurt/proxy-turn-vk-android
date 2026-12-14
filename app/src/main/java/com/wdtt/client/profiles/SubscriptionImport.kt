@@ -166,7 +166,7 @@ object SubscriptionImport {
         return list
     }
 
-    private fun parseProfileObject(jsonObj: JSONObject): ConnectionProfile? {
+    internal fun parseProfileObject(jsonObj: JSONObject): ConnectionProfile? {
         val name = jsonObj.optString("name", "Imported")
         val peer = jsonObj.optString("peer", "")
         if (peer.isBlank()) return null
@@ -185,7 +185,10 @@ object SubscriptionImport {
             password = pass,
             trafficMb = traffic.coerceAtLeast(0.0),
             groupId = "",
-            useGlobalHashes = hashes.isBlank()
+            useGlobalHashes = hashes.isBlank(),
+            diagKey = jsonObj.optString("diagKey", jsonObj.optString("dk", "")).trim(),
+            rawPort = jsonObj.optInt("rawPort", jsonObj.optInt("raw")).takeIf { it in 1..65535 },
+            directPort = jsonObj.optInt("directPort", jsonObj.optInt("direct")).takeIf { it in 1..65535 }
         )
     }
 
@@ -206,7 +209,10 @@ object SubscriptionImport {
                 workersPerHash = workers,
                 listenPort = port,
                 password = pass,
-                useGlobalHashes = hashes.isBlank()
+                useGlobalHashes = hashes.isBlank(),
+                diagKey = uri.getQueryParameter("dk").orEmpty().trim(),
+                rawPort = uri.getQueryParameter("raw")?.toIntOrNull()?.takeIf { it in 1..65535 },
+                directPort = uri.getQueryParameter("direct")?.toIntOrNull()?.takeIf { it in 1..65535 }
             )
         } catch (_: Exception) {
             null

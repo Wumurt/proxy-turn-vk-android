@@ -44,6 +44,7 @@ class TunnelService : Service() {
     private var screenStateReceiver: BroadcastReceiver? = null
     private var wakeRecoveryJob: Job? = null
     private var wakeGraceUntilMs = 0L
+    private var screenOffAtMs = 0L
     private var deviceWasInteractive = true
     private val activeNetworks = mutableSetOf<Network>()
     private val networkFingerprints = mutableMapOf<Network, String>()
@@ -70,7 +71,7 @@ class TunnelService : Service() {
         }
 
         when (intent.action) {
-            "START", "START_FORCED" -> {
+            "START", "START_FORCED", "START_SAVED" -> {
                 val notification = createNotification("Запуск...")
                 startPersistentForeground(notification)
 
@@ -92,8 +93,9 @@ class TunnelService : Service() {
                         // VPN-режима "утекает" в rawtun: лишний -notls в cmd и лишняя плашка
                         // "[СЕТЬ] Транспорт: без DTLS" на экране логов при активном Raw.
                         val noDtlsEnabled = !isRawTun && store.noDtlsEnabled.first()
-                        val serverDirectPort = if (manualPortsEnabled) store.serverDirectPort.first() else 56002
-                        val serverRawPort = if (manualPortsEnabled) store.serverRawPort.first() else 56003
+                        val activeProfile = profileForPeer(store, basePeer)
+                        val serverDirectPort = activeProfile?.directPort ?: if (manualPortsEnabled) store.serverDirectPort.first() else 56002
+                        val serverRawPort = activeProfile?.rawPort ?: if (manualPortsEnabled) store.serverRawPort.first() else 56003
                         val effectiveServerPort = when {
                             isRawTun -> serverRawPort
                             noDtlsEnabled -> serverDirectPort
@@ -147,11 +149,17 @@ class TunnelService : Service() {
                             socksUsername = socksUsername,
                             socksPassword = socksPassword,
                             noDtls = noDtlsEnabled,
-                            turnTcp = store.turnTcpEnabled.first(),
-                            detailedLogs = store.detailedLogs.first()
+                            turnTransport = store.turnTransport.first(),
+                            turnHosts = store.turnHosts.first(),
+                            detailedLogs = store.detailedLogs.first(),
+                            diagKey = activeProfile?.diagKey.orEmpty(),
+                            diagPorts = diagPortsArg(basePeer, serverDtlsPort, serverDirectPort, serverRawPort)
                         )
                         launch(Dispatchers.Main) {
-                            startTunnel(params, forceStart = intent.action == "START_FORCED")
+                            startTunnel(
+                                params,
+                                forceStart = intent.action == "START_FORCED" || intent.action == "START_SAVED"
+                            )
                         }
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
@@ -161,6 +169,7 @@ class TunnelService : Service() {
                 }
             }
             "STOP" -> stopTunnel()
+            "SWITCH_MODE" -> switchMode(intent.getStringExtra("connection_mode"))
             "DEPLOY_START" -> {
                 val notification = createNotification("Установка на сервер...", "DEPLOY_CANCEL", "Отменить")
                 startPersistentForeground(notification)
@@ -197,8 +206,9 @@ class TunnelService : Service() {
                 val isRawTunRestore = connectionModeRestore == SettingsStore.CONNECTION_MODE_RAWTUN
                 val serverDtlsPort = if (manualPortsEnabled) store.serverDtlsPort.first() else 56000
                 val noDtlsEnabled = !isRawTunRestore && store.noDtlsEnabled.first()
-                val serverDirectPort = if (manualPortsEnabled) store.serverDirectPort.first() else 56002
-                val serverRawPort = if (manualPortsEnabled) store.serverRawPort.first() else 56003
+                val activeProfile = profileForPeer(store, basePeer)
+                val serverDirectPort = activeProfile?.directPort ?: if (manualPortsEnabled) store.serverDirectPort.first() else 56002
+                val serverRawPort = activeProfile?.rawPort ?: if (manualPortsEnabled) store.serverRawPort.first() else 56003
                 val effectiveServerPort = when {
                     isRawTunRestore -> serverRawPort
                     noDtlsEnabled -> serverDirectPort
@@ -227,8 +237,11 @@ class TunnelService : Service() {
                     socksUsername = store.socksUsername.first(),
                     socksPassword = store.socksPassword.first(),
                     noDtls = noDtlsEnabled,
-                    turnTcp = store.turnTcpEnabled.first(),
-                    detailedLogs = store.detailedLogs.first()
+                    turnTransport = store.turnTransport.first(),
+                    turnHosts = store.turnHosts.first(),
+                    detailedLogs = store.detailedLogs.first(),
+                    diagKey = activeProfile?.diagKey.orEmpty(),
+                    diagPorts = diagPortsArg(basePeer, serverDtlsPort, serverDirectPort, serverRawPort)
                 )
                 if (params.peer.isNotEmpty() && (params.vkAuthMode == SettingsStore.VK_TEAMS || params.vkHashes.isNotEmpty())) {
                     launch(Dispatchers.Main) {
@@ -265,6 +278,33 @@ class TunnelService : Service() {
         startStatsUpdater()
     }
 
+    /**
+     * Смена режима (WG ↔ Raw) при включённом туннеле: сервис остаётся в
+     * foreground, туннель останавливается и сразу поднимается заново с
+     * сохранёнными настройками - как «Остановить» → «Подключить», но одним
+     * нажатием. SOCKS5 сюда не попадает: ему не нужен VPN, а обратному
+     * переходу нужно разрешение VPN - это делается обычной кнопкой.
+     */
+    private fun switchMode(rawMode: String?) {
+        val mode = SettingsStore.normalizeConnectionMode(rawMode ?: return)
+        if (mode == SettingsStore.CONNECTION_MODE_SOCKS) return
+        val current = TunnelManager.currentConnectionMode()
+        if (current == null || current == SettingsStore.CONNECTION_MODE_SOCKS) return
+        if (current == mode) return
+        val appContext = applicationContext
+        TunnelManager.scope.launch {
+            SettingsStore(appContext).saveConnectionMode(mode)
+            launch(Dispatchers.Main) {
+                val title = if (mode == SettingsStore.CONNECTION_MODE_RAWTUN) "Raw" else "WG"
+                updateJob?.cancel()
+                TunnelManager.stop(force = true)
+                TunnelManager.beginConnecting("Переключаемся на $title…")
+                updateNotification("Переключаемся на $title…")
+                onStartCommand(Intent(appContext, TunnelService::class.java).apply { action = "START_SAVED" }, 0, 0)
+            }
+        }
+    }
+
     private fun stopTunnel() {
         updateJob?.cancel()
 
@@ -282,6 +322,24 @@ class TunnelService : Service() {
         stopSelf()
     }
 
+    private suspend fun profileForPeer(store: SettingsStore, peer: String): ConnectionProfile? {
+        val id = store.currentProfileId.first()
+        if (id.isBlank()) return null
+        return ProfilesStore(applicationContext).getProfileOnce(id)?.takeIf {
+            PeerAddress.host(it.peer).equals(PeerAddress.host(peer), ignoreCase = true)
+        }
+    }
+
+    /**
+     * Порты сервера для диагностики (go_client -diag-ports). Порт WG берём из
+     * адреса профиля, если он там есть (ссылки бота кладут реальный порт),
+     * иначе из настроек.
+     */
+    private fun diagPortsArg(basePeer: String, dtlsPort: Int, directPort: Int, rawPort: Int): String {
+        val dtls = PeerAddress.port(basePeer) ?: dtlsPort
+        return "dtls=$dtls,direct=$directPort,raw=$rawPort"
+    }
+
     private fun setupNetworkCallback() {
         connectivityManager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         activeNetworks.clear()
@@ -292,6 +350,7 @@ class TunnelService : Service() {
                 val wasEmpty = activeNetworks.isEmpty()
                 activeNetworks.add(network)
                 rememberNetworkFingerprint(network)
+                checkWifiStopOnTransition()
                 if (wasEmpty) {
                     if (isTunnelPaused) {
                         isTunnelPaused = false
@@ -311,6 +370,7 @@ class TunnelService : Service() {
                 super.onLost(network)
                 activeNetworks.remove(network)
                 networkFingerprints.remove(network)
+                checkWifiStopOnTransition()
                 if (activeNetworks.isEmpty() && TunnelManager.running.value && !isTunnelPaused) {
                     isTunnelPaused = true
                     recoveringFromNetworkLoss = true
@@ -328,6 +388,7 @@ class TunnelService : Service() {
                 if (network !in activeNetworks) return
                 val prev = networkFingerprints[network]
                 val next = rememberNetworkFingerprint(network)
+                checkWifiStopOnTransition()
                 if (prev != null && prev != next) {
                     noteUnderlyingNetworkChange()
                 }
@@ -336,6 +397,7 @@ class TunnelService : Service() {
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 super.onLinkPropertiesChanged(network, linkProperties)
                 if (network !in activeNetworks) return
+                checkWifiStopOnTransition()
                 noteUnderlyingNetworkChange()
             }
         }
@@ -348,7 +410,7 @@ class TunnelService : Service() {
             .build()
             
         connectivityManager?.registerNetworkCallback(request, networkCallback!!)
-        wasOnWifi = isUnderlyingWifiActive()
+        wasOnWifi = isUnderlyingWifiPresent()
     }
 
     /**
@@ -415,29 +477,23 @@ class TunnelService : Service() {
         lastUnderlyingFingerprint = fingerprint
         handleNetworkChange()
     }
-    
-    private fun handleNetworkChange() {
-        val nowOnWifi = isUnderlyingWifiActive()
-        val wifiPresent = isUnderlyingWifiPresent()
+
+    private fun checkWifiStopOnTransition() {
+        val nowOnWifi = isUnderlyingWifiPresent()
         val transitionedToWifi = nowOnWifi && !wasOnWifi
         wasOnWifi = nowOnWifi
+        if (!transitionedToWifi || !TunnelManager.running.value) return
 
         TunnelManager.scope.launch {
-            val stopOnWifi = SettingsStore(applicationContext).stopOnWifi.first()
-            // Только переход на Wi‑Fi гасит туннель. Ручной старт уже на Wi‑Fi — ок.
-            if (stopOnWifi && transitionedToWifi && TunnelManager.running.value && !isTunnelPaused) {
-                Log.d("TunnelService", "Подключились к Wi‑Fi — отключаем туннель по настройке")
-                TunnelManager.addNetworkLog("[СЕТЬ] Wi‑Fi: туннель отключён (опция «Отключать на Wi‑Fi»)")
-                launch(Dispatchers.Main) { stopTunnel() }
-                return@launch
-            }
-            // Wi‑Fi поднимается (ещё без VALIDATED) при включённой опции — не реконнектимся,
-            // иначе «Переподключение» съедает стоп debounce'ом на validated.
-            if (stopOnWifi && !nowOnWifi && wifiPresent && TunnelManager.running.value && !isTunnelPaused) {
-                Log.d("TunnelService", "Wi‑Fi поднимается — ждём VALIDATED, без переподключения")
-                return@launch
-            }
+            if (!SettingsStore(applicationContext).stopOnWifi.first()) return@launch
+            Log.d("TunnelService", "Подключились к Wi‑Fi - отключаем туннель по настройке")
+            TunnelManager.addNetworkLog("[СЕТЬ] Wi‑Fi: туннель отключён (опция «Отключать на Wi‑Fi»)")
+            launch(Dispatchers.Main) { stopTunnel() }
+        }
+    }
 
+    private fun handleNetworkChange() {
+        TunnelManager.scope.launch {
             if (recoveringFromNetworkLoss) {
                 scheduleNetworkReturnRecovery()
             } else {
@@ -450,7 +506,7 @@ class TunnelService : Service() {
         networkRecoveryJob?.cancel()
         networkRecoveryJob = TunnelManager.scope.launch {
             if (!TunnelManager.running.value || isTunnelPaused) return@launch
-            TunnelManager.addNetworkLog("[СЕТЬ] Сеть появилась. Ждём подтверждения и стабилизации.")
+            TunnelManager.addNetworkLog("[СЕТЬ] Сеть появилась, жду пока она устоится")
             delay(5_000)
             val validationDeadline = System.currentTimeMillis() + 25_000L
             while (!hasValidatedUnderlyingNetwork() && System.currentTimeMillis() < validationDeadline) {
@@ -460,7 +516,7 @@ class TunnelService : Service() {
             if (!TunnelManager.running.value || isTunnelPaused || !hasValidatedUnderlyingNetwork()) return@launch
             recoveringFromNetworkLoss = false
             wasOnWifi = isUnderlyingWifiActive()
-            performHybridNetworkRecovery("сеть появилась")
+            performNetworkRecovery("сеть появилась")
         }
     }
 
@@ -468,37 +524,20 @@ class TunnelService : Service() {
         networkRecoveryJob?.cancel()
         networkRecoveryJob = TunnelManager.scope.launch {
             if (!TunnelManager.running.value || isTunnelPaused) return@launch
-            val changedAt = System.currentTimeMillis()
-            TunnelManager.addNetworkLog("[СЕТЬ] Сеть изменилась. Даём туннелю 15 секунд на самостоятельное восстановление.")
-            delay(15_000)
+            TunnelManager.addNetworkLog("[СЕТЬ] Сеть сменилась, переподключусь когда она устоится")
+            delay(4_000)
             if (!TunnelManager.running.value || isTunnelPaused ||
                 System.currentTimeMillis() < wakeGraceUntilMs || !hasValidatedUnderlyingNetwork()) return@launch
-            if (TunnelManager.hasDownlinkTrafficSince(changedAt)) {
-                TunnelManager.addNetworkLog("[СЕТЬ] Туннель сам восстановил трафик на новой сети.")
-                return@launch
-            }
-            performHybridNetworkRecovery("смена сети")
+            performNetworkRecovery("смена сети")
         }
     }
 
-    private suspend fun performHybridNetworkRecovery(reason: String) {
+    private suspend fun performNetworkRecovery(reason: String) {
         if (!TunnelManager.running.value || isTunnelPaused || !hasValidatedUnderlyingNetwork()) return
         lastNetworkRecoveryAttemptMs = System.currentTimeMillis()
-        val softRestartAt = System.currentTimeMillis()
-        updateNotification("Восстановление транспорта...")
-        TunnelManager.addNetworkLog("[СЕТЬ] Мягко перезапускаем транспорт, не закрывая VPN-интерфейс.")
-        TunnelManager.restartTransport(reason, force = true)
-        delay(30_000)
-        if (!TunnelManager.running.value || isTunnelPaused || !hasValidatedUnderlyingNetwork()) return
-        if (TunnelManager.hasHealthyRestartSince(softRestartAt)) {
-            updateNotification("Подключено")
-            TunnelManager.addNetworkLog("[СЕТЬ] Транспорт восстановился без пересоздания VPN.")
-            return
-        }
-        lastNetworkRecoveryAttemptMs = System.currentTimeMillis()
-        updateNotification("Полное восстановление...")
-        TunnelManager.addNetworkLog("[СЕТЬ] Мягкий перезапуск не вернул связь. Полностью пересоздаём VPN и транспорт.")
-        TunnelManager.reconnectAll("$reason: резервное восстановление", force = true)
+        updateNotification("Переподключение...")
+        TunnelManager.addNetworkLog("[СЕТЬ] Перезапускаю VPN и транспорт под новую сеть")
+        TunnelManager.reconnectAll(reason, force = true)
     }
 
     private fun hasValidatedUnderlyingNetwork(): Boolean {
@@ -510,19 +549,27 @@ class TunnelService : Service() {
 
     private fun setupScreenStateReceiver() {
         deviceWasInteractive = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
+        TunnelManager.setScreenOn(deviceWasInteractive)
+        if (!deviceWasInteractive) screenOffAtMs = System.currentTimeMillis()
         screenStateReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: android.content.Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
                         deviceWasInteractive = false
+                        TunnelManager.setScreenOn(false)
+                        screenOffAtMs = System.currentTimeMillis()
                         wakeRecoveryJob?.cancel()
                         wakeRecoveryJob = null
                         wakeGraceUntilMs = 0L
-                        TunnelManager.addNetworkLog("[СОН] Экран выключен. Не перезапускаем VPN из-за фоновых событий сети.")
+                        TunnelManager.addNetworkLog("[СОН] Экран выключен, фоновые смены сети VPN не перезапускают")
                     }
                     Intent.ACTION_SCREEN_ON -> {
                         deviceWasInteractive = true
-                        scheduleWakeRecovery()
+                        TunnelManager.setScreenOn(true)
+                        val now = System.currentTimeMillis()
+                        val screenOffDurationMs = if (screenOffAtMs > 0L) now - screenOffAtMs else 0L
+                        screenOffAtMs = 0L
+                        scheduleWakeRecovery(screenOffDurationMs)
                     }
                 }
             }
@@ -533,24 +580,34 @@ class TunnelService : Service() {
         })
     }
 
-    private fun scheduleWakeRecovery() {
+    /**
+     * После пробуждения потоки сами проверяют себя (go_client/liveness.go):
+     * при включении экрана каждый сразу шлёт keepalive, мёртвые снимаются
+     * за несколько секунд и переподнимаются, живые остаются. Поэтому здесь
+     * только страховка: если через 25 с не ожило ничего - перезапускаем
+     * транспорт. Раньше Raw после минуты сна перезапускался всегда, а это
+     * ~6 с без связи и пачка запросов кредов к VK на каждое включение экрана.
+     */
+    private fun scheduleWakeRecovery(screenOffDurationMs: Long) {
         wakeRecoveryJob?.cancel()
         wakeGraceUntilMs = System.currentTimeMillis() + 30_000L
         wakeRecoveryJob = TunnelManager.scope.launch {
             if (!TunnelManager.running.value || isTunnelPaused) return@launch
-            TunnelManager.addNetworkLog("[СОН] Устройство проснулось; даём текущему VPN восстановиться без перезапуска.")
-            delay(30_000)
+            TunnelManager.addNetworkLog(
+                "[СОН] Экран включён после ${screenOffDurationMs / 1000} с, проверяю потоки"
+            )
+            delay(25_000)
             if (!deviceWasInteractive || !TunnelManager.running.value || isTunnelPaused || !hasValidatedUnderlyingNetwork()) return@launch
             if (TunnelManager.hasRecentTransportActivity(45_000L)) {
-                TunnelManager.addNetworkLog("[СОН] VPN подал свежие признаки жизни после пробуждения.")
+                TunnelManager.addNetworkLog("[СОН] Туннель работает")
                 return@launch
             }
             val now = System.currentTimeMillis()
             if (now - lastNetworkRecoveryAttemptMs < 120_000L) return@launch
             lastNetworkRecoveryAttemptMs = now
             updateNotification("Восстановление после сна...")
-            TunnelManager.addNetworkLog("[СОН] VPN не ожил после пробуждения. Мягко переподключаем транспорт.")
-            TunnelManager.restartTransport()
+            TunnelManager.addNetworkLog("[СОН] Туннель не отвечает после сна, перезапускаю транспорт")
+            TunnelManager.restartTransport("пробуждение после сна", force = true)
         }
     }
 

@@ -15,6 +15,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -47,6 +48,7 @@ import com.wdtt.client.AppLinks
 import com.wdtt.client.PeerAddress
 import com.wdtt.client.ConnectionProfile
 import com.wdtt.client.ProfilesStore
+import com.wdtt.client.SubscriptionImport
 import android.widget.Toast
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -171,6 +173,21 @@ fun ProfilesTab(
         }
     }
 
+    // Проверка соединения отдельного профиля (кнопка на карточке). Лист с
+    // подробностями открывается сразу и обновляется по ходу проверки.
+    var diagProfileId by rememberSaveable { mutableStateOf<String?>(null) }
+
+    fun checkProfile(profile: ConnectionProfile) {
+        diagProfileId = profile.id
+        if (com.wdtt.client.ProfileDiagnostics.isRunning(profile.id)) return
+        val effectiveHashes = if (profile.useGlobalHashes) globalHashes.ifEmpty { profile.vkHashes } else profile.vkHashes
+        // Не rememberCoroutineScope: уход с вкладки не должен обрывать проверку.
+        com.wdtt.client.TunnelManager.scope.launch {
+            val rtt = com.wdtt.client.ProfileDiagnostics.run(context, profile, effectiveHashes)
+            withContext(Dispatchers.Main) { pingResults[profile.id] = rtt }
+        }
+    }
+
     fun pingAllProfiles(list: List<ConnectionProfile>) {
         list.forEach { pingProfile(it) }
     }
@@ -196,6 +213,9 @@ fun ProfilesTab(
                             obj.put("workersPerHash", p.workersPerHash)
                             obj.put("listenPort", p.listenPort)
                             obj.put("password", p.password)
+                            if (p.diagKey.isNotBlank()) obj.put("diagKey", p.diagKey)
+                            p.rawPort?.let { obj.put("rawPort", it) }
+                            p.directPort?.let { obj.put("directPort", it) }
                             val groupName = groups.find { it.id == p.groupId }?.name ?: ""
                             obj.put("groupName", groupName)
                             jsonArray.put(obj)
@@ -233,6 +253,9 @@ fun ProfilesTab(
                             obj.put("workersPerHash", p.workersPerHash)
                             obj.put("listenPort", p.listenPort)
                             obj.put("password", p.password)
+                            if (p.diagKey.isNotBlank()) obj.put("diagKey", p.diagKey)
+                            p.rawPort?.let { obj.put("rawPort", it) }
+                            p.directPort?.let { obj.put("directPort", it) }
                             jsonArray.put(obj)
                         }
                         context.contentResolver.openOutputStream(uri)?.use { os ->
@@ -276,12 +299,7 @@ fun ProfilesTab(
 
                                         for (i in 0 until jsonArray.length()) {
                                             val obj = jsonArray.getJSONObject(i)
-                                            val name = obj.optString("name", "Imported")
-                                            val peer = obj.optString("peer", "")
-                                            val vkHashes = obj.optString("vkHashes", "")
-                                            val workers = obj.optInt("workersPerHash", 9)
-                                            val port = obj.optInt("listenPort", 9000)
-                                            val pass = obj.optString("password", "")
+                                            val profile = SubscriptionImport.parseProfileObject(obj) ?: continue
                                             val groupName = obj.optString("groupName", "")
                                             
                                             val targetGroupId = if (groupName.isNotBlank()) {
@@ -292,7 +310,7 @@ fun ProfilesTab(
                                                 ""
                                             }
                                             
-                                            profilesStore.createProfile(name, peer, vkHashes, workers, port, pass, targetGroupId)
+                                            profilesStore.saveProfile(profile.copy(groupId = targetGroupId))
                                             importedCount++
                                         }
                                         break
@@ -472,7 +490,7 @@ fun ProfilesTab(
         val name = nameInput.trim()
         val peer = peerInput.trim()
         val hashes = hashesInput.trim()
-        val workers = workersInput.toIntOrNull()?.coerceIn(1, 128) ?: 9
+        val workers = workersInput.toIntOrNull()?.coerceIn(1, SettingsStore.MAX_TOTAL_WORKERS) ?: 9
         val port = portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000
         val password = passwordInput
         
@@ -489,6 +507,9 @@ fun ProfilesTab(
                 profilesStore.saveProfile(p.copy(useGlobalHashes = useGlobal))
             } else {
                 val existingProfile = profiles.firstOrNull { it.id == currentEditId }
+                val sameServer = existingProfile?.takeIf {
+                    PeerAddress.host(it.peer).equals(PeerAddress.host(peer), ignoreCase = true)
+                }
                 val existingTraffic = existingProfile?.trafficMb ?: 0.0
                 val existingGroupId = existingProfile?.groupId ?: ""
                 profilesStore.saveProfile(
@@ -502,7 +523,10 @@ fun ProfilesTab(
                         password = password,
                         trafficMb = existingTraffic,
                         groupId = existingGroupId,
-                        useGlobalHashes = useGlobal
+                        useGlobalHashes = useGlobal,
+                        diagKey = sameServer?.diagKey.orEmpty(),
+                        rawPort = sameServer?.rawPort,
+                        directPort = sameServer?.directPort,
                     )
                 )
             }
@@ -542,7 +566,7 @@ fun ProfilesTab(
                     }
 
                     if (!useGlobalHashesInput) {
-                        OutlinedTextField(value = hashesInput, onValueChange = { hashesInput = it }, label = { Text("VK-хеши") }, minLines = 2)
+                        OutlinedTextField(value = hashesInput, onValueChange = { hashesInput = it }, label = { Text(if (vkTeams) "VK-хеши (не обязательны)" else "VK-хеши") }, minLines = 2)
                     } else {
                         OutlinedTextField(
                             value = globalHashes.ifEmpty { "Не заданы (настройте на главной)" },
@@ -1656,8 +1680,11 @@ fun ProfilesTab(
                             Spacer(Modifier.width(8.dp))
                             
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                // Полная проверка профиля (как на главной): TURN,
+                                // ответ сервера, пароль, порты, крупные пакеты.
+                                val checking = com.wdtt.client.ProfileDiagnostics.isRunning(profile.id)
                                 androidx.compose.material3.FilledIconButton(
-                                    onClick = { pingProfile(profile) },
+                                    onClick = { checkProfile(profile) },
                                     modifier = Modifier.size(28.dp),
                                     colors = androidx.compose.material3.IconButtonDefaults.filledIconButtonColors(
                                         containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
@@ -1665,7 +1692,7 @@ fun ProfilesTab(
                                     ),
                                     enabled = pingingState[profile.id] != true
                                 ) {
-                                    if (pingingState[profile.id] == true) {
+                                    if (checking || pingingState[profile.id] == true) {
                                         CircularProgressIndicator(
                                             modifier = Modifier.size(14.dp),
                                             strokeWidth = 1.5.dp,
@@ -1673,8 +1700,8 @@ fun ProfilesTab(
                                         )
                                     } else {
                                         Icon(
-                                            imageVector = Icons.Filled.SignalCellularAlt,
-                                            contentDescription = "Проверить пинг",
+                                            imageVector = Icons.Rounded.NetworkCheck,
+                                            contentDescription = "Проверить соединение",
                                             modifier = Modifier.size(16.dp)
                                         )
                                     }
@@ -1991,6 +2018,30 @@ fun ProfilesTab(
         }
     }
 
+    diagProfileId?.let { id ->
+        val profile = profiles.firstOrNull { it.id == id }
+        if (profile == null) {
+            diagProfileId = null
+        } else {
+            val diagState = com.wdtt.client.ProfileDiagnostics.states[id] ?: com.wdtt.client.DiagnosticsState()
+            DiagnosticsSheet(
+                state = diagState,
+                tunnelActive = true,
+                onRun = { checkProfile(profile) },
+                onAction = {},
+                onCopy = {
+                    val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    val report = "Профиль: ${profile.name}\n" + com.wdtt.client.ConnectionDiagnostics.reportText(diagState)
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Проверка профиля", report))
+                    Toast.makeText(context, "Отчёт скопирован - паролей и ключей в нём нет", Toast.LENGTH_SHORT).show()
+                },
+                onDismiss = { diagProfileId = null },
+                title = profile.name,
+                standalone = true,
+            )
+        }
+    }
+
     showExportSheet?.let { profile ->
         val exportDtlsPort = if (savedManualPortsEnabled) savedServerDtlsPort else 56000
         ExportProfileSheet(
@@ -2055,7 +2106,10 @@ private fun parseQrConfig(rawText: String): ConnectionProfile? {
                 vkHashes = hashes,
                 workersPerHash = workers,
                 listenPort = port,
-                password = pass
+                password = pass,
+                diagKey = uri.getQueryParameter("dk").orEmpty().trim(),
+                rawPort = uri.getQueryParameter("raw")?.toIntOrNull()?.takeIf { it in 1..65535 },
+                directPort = uri.getQueryParameter("direct")?.toIntOrNull()?.takeIf { it in 1..65535 }
             )
         } catch (e: Exception) {
             // fallback
@@ -2089,7 +2143,10 @@ private fun parseQrConfig(rawText: String): ConnectionProfile? {
                 vkHashes = hashes,
                 workersPerHash = workers,
                 listenPort = port,
-                password = pass
+                password = pass,
+                diagKey = jsonObj.optString("diagKey", jsonObj.optString("dk", "")).trim(),
+                rawPort = jsonObj.optInt("rawPort", jsonObj.optInt("raw")).takeIf { it in 1..65535 },
+                directPort = jsonObj.optInt("directPort", jsonObj.optInt("direct")).takeIf { it in 1..65535 }
             )
         } catch (e: Exception) {
             // invalid json

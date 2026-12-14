@@ -52,7 +52,12 @@ fun ExportProfileSheet(
         val peerEsc = URLEncoder.encode(exportPeer, "UTF-8")
         val hashesEsc = URLEncoder.encode(profile.vkHashes, "UTF-8")
         val passEsc = URLEncoder.encode(profile.password, "UTF-8")
-        "qwdtt://config?name=$nameEsc&peer=$peerEsc&hashes=$hashesEsc&workers=${profile.workersPerHash}&port=${profile.listenPort}&pass=$passEsc"
+        val metadata = buildString {
+            if (profile.diagKey.isNotBlank()) append("&dk=" + URLEncoder.encode(profile.diagKey, "UTF-8"))
+            profile.rawPort?.let { append("&raw=$it") }
+            profile.directPort?.let { append("&direct=$it") }
+        }
+        "qwdtt://config?name=$nameEsc&peer=$peerEsc&hashes=$hashesEsc&workers=${profile.workersPerHash}&port=${profile.listenPort}&pass=$passEsc$metadata"
     }
 
     LaunchedEffect(link) {
@@ -69,16 +74,17 @@ fun ExportProfileSheet(
     ) { uri ->
         if (uri != null) {
             try {
-                val json = """
-                    {
-                        "name": "${profile.name.replace("\"", "\\\"")}",
-                        "peer": "${PeerAddress.ensurePort(profile.peer, serverDtlsPort).replace("\"", "\\\"")}",
-                        "vkHashes": "${profile.vkHashes.replace("\"", "\\\"")}",
-                        "workersPerHash": ${profile.workersPerHash},
-                        "listenPort": ${profile.listenPort},
-                        "password": "${profile.password.replace("\"", "\\\"")}"
-                    }
-                """.trimIndent()
+                val json = org.json.JSONObject().apply {
+                    put("name", profile.name)
+                    put("peer", PeerAddress.ensurePort(profile.peer, serverDtlsPort))
+                    put("vkHashes", profile.vkHashes)
+                    put("workersPerHash", profile.workersPerHash)
+                    put("listenPort", profile.listenPort)
+                    put("password", profile.password)
+                    if (profile.diagKey.isNotBlank()) put("diagKey", profile.diagKey)
+                    profile.rawPort?.let { put("rawPort", it) }
+                    profile.directPort?.let { put("directPort", it) }
+                }.toString(2)
                 context.contentResolver.openOutputStream(uri)?.use {
                     it.write(json.toByteArray())
                 }

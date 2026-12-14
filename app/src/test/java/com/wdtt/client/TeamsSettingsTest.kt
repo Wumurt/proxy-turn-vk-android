@@ -34,9 +34,9 @@ class TeamsSettingsTest {
     @Test
     fun teamsWorkerLimitDoesNotDependOnCallLinks() {
         for (hashCount in listOf(0, 1, SettingsStore.MAX_VK_HASHES)) {
-            assertEquals(54, SettingsStore.maxWorkersForVkMode(SettingsStore.VK_TEAMS, hashCount))
+            assertEquals(54, SettingsStore.maxWorkers(accountMode = false, hashCount = hashCount, teams = true))
         }
-        assertEquals(4, SettingsStore.maxWorkersForVkMode("account", 1))
-        assertEquals(27, SettingsStore.maxWorkersForVkMode("anonymous", 1))
+        assertEquals(10, SettingsStore.maxWorkers(accountMode = true, hashCount = 1))
+        assertEquals(27, SettingsStore.maxWorkers(accountMode = false, hashCount = 1))
     }
 }

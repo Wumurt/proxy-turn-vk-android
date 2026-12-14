@@ -60,10 +60,6 @@ object TunnelManager {
     private var processStartedAtMs = 0L
     private var lastActiveAtMs = 0L
     private var lastStatsReceivedAtMs = 0L
-    @Volatile private var lastUplinkMb = 0.0
-    @Volatile private var lastDownlinkMb = 0.0
-    @Volatile private var lastUplinkChangedAtMs = 0L
-    @Volatile private var lastDownlinkChangedAtMs = 0L
     private var lastReconnectAtMs = 0L
     private val reconnectMutex = Mutex()
     @Volatile private var keepWireGuardOnNextConfig = false
@@ -103,11 +99,31 @@ object TunnelManager {
      * вызывает clearLogs() и сообщение исчезает мгновенно вместе со всем логом.
      */
     val lastFatalError = MutableStateFlow<String?>(null)
+    /**
+     * VK ответил «anonymous calls are disabled» (Go: VK_ANON_DISABLED|).
+     * MainActivity показывает окно с кнопкой «Войти в VK».
+     */
+    val vkAnonDisabledPrompt = MutableStateFlow(false)
+    /** Звонки, про которые VK ответил «Call not found»: MainActivity предлагает заменить. */
+    val endedVkHashes = MutableStateFlow<List<String>>(emptyList())
+
+    /** Текущий запуск идёт через VK Teams (без ссылок и аккаунта VK). */
+    @Volatile
+    private var teamsActive = false
     val config = MutableStateFlow<String?>(null)
     val stats = MutableStateFlow("Ожидание данных...")
     val activeWorkers = MutableStateFlow(0)
     val isReconnecting = MutableStateFlow(false)
     val connectionPipeline = MutableStateFlow(ConnectionPipelineState())
+    /** Проверка соединения через VK (см. ConnectionDiagnostics, go_client/netdiag.go). */
+    val diagnostics = MutableStateFlow(DiagnosticsState())
+    @Volatile private var diagTriggerFile: java.io.File? = null
+    /** Проверку попросили до запуска процесса - триггер создаётся вместе с ним. */
+    @Volatile private var pendingManualDiag = false
+    /** Экран включён - Go реже шлёт keepalive, пока он выключен (go_client/liveness.go). */
+    @Volatile private var screenOn = true
+    /** Строки в stdin Go-процесса пишутся из разных потоков - не даём им перемешаться. */
+    private val goStdinLock = Any()
     /** Плановый рестарт транспорта (смена сети): log reader не должен сбрасывать running. */
     @Volatile
     var transportRestartInProgress: Boolean = false
@@ -143,6 +159,8 @@ object TunnelManager {
     private const val PIPELINE_RAW_STEP_TIMEOUT_MS = 25_000L
     /** Вход в несколько звонков через аккаунт VK может занять дольше. */
     private const val PIPELINE_VK_STEP_TIMEOUT_MS = 30_000L
+    const val VK_ANON_DISABLED_MESSAGE =
+        "VK отключил анонимный вход в звонки. Включите «Вход через аккаунт VK» и войдите в VK."
     /** Инкремент → MainActivity / SettingsTab открывают диалог ⚙️ настроек. */
     val openAppSettingsRequest = MutableStateFlow(0L)
 
@@ -295,6 +313,7 @@ object TunnelManager {
         if (!isSwitching) {
             clearLogs()
             lastFatalError.value = null
+            diagnostics.value = DiagnosticsState(requested = pendingManualDiag)
             // Флаг обновится в startJob через first()/collect; пока — кэш.
             currentParams = params
             resetConnectionPipeline()
@@ -325,7 +344,6 @@ object TunnelManager {
             processStartedAtMs = 0L
             lastActiveAtMs = 0L
             lastStatsReceivedAtMs = 0L
-            resetTransportTrafficHealth()
             keepWireGuardOnNextConfig = false
             preservedWireGuardConfig = null
             activeHashIndex = 0
@@ -347,6 +365,9 @@ object TunnelManager {
             }
             startJob = scope.launch {
             try {
+                // Режим VK Teams заменяет и ссылки, и аккаунт VK: дальше идём
+                // по анонимной ветке, а клиенту передаём -vk-auth teams.
+                teamsActive = params.vkAuthMode == SettingsStore.VK_TEAMS
                 // Дожидаемся завершения фонового teardown от предыдущего stop()
                 // (см. stop(): он больше не блокирует вызывающий поток через
                 // runBlocking, а запускает teardown в stopJob асинхронно) —
@@ -378,11 +399,16 @@ object TunnelManager {
                 val targetHash = if (activeHashIndex == 0) params.vkHashes else params.secondaryVkHash
                 
                 // Robust hash parsing: split by comma, newline, or whitespace
-                val hashList = targetHash
-                    .split(Regex("[,\\s\\n]+"))
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .take(SettingsStore.MAX_VK_HASHES)
+                // VK Teams создаёт звонок сам - ссылки пользователя не передаём.
+                val hashList = if (teamsMode) {
+                    listOf(SettingsStore.TEAMS_LINK_PLACEHOLDER)
+                } else {
+                    targetHash
+                        .split(Regex("[,\\s\\n]+"))
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .take(SettingsStore.MAX_VK_HASHES)
+                }
 
                 if (!teamsMode && hashList.isEmpty()) {
                     updateLog("hash_error", "Ошибка: Хеш не указан", 99, true)
@@ -407,12 +433,26 @@ object TunnelManager {
 
                 val hashCount = hashList.size.coerceIn(1, SettingsStore.MAX_VK_HASHES)
                 val accountMode = params.vkAuthMode == "account"
-                val maxWorkers = SettingsStore.maxWorkersForVkMode(params.vkAuthMode, hashCount)
-                val totalWorkers = params.workersPerHash.coerceIn(1, maxWorkers)
+                val accountPerHash = if (accountMode) {
+                    SettingsStore(appContext).vkAccountWorkersPerHash.first()
+                } else {
+                    0
+                }
+                val totalWorkers = if (teamsMode) {
+                    SettingsStore.teamsWorkers(params.workersPerHash)
+                } else if (accountMode) {
+                    SettingsStore.accountWorkers(hashCount, accountPerHash)
+                } else {
+                    params.workersPerHash.coerceIn(1, SettingsStore.maxAnonymousWorkers(hashCount))
+                }
                 
                 val hashMode = if (activeHashIndex == 0) "Основной" else "Запасной"
-                val sourceLabel = if (teamsMode) "VK Teams" else "[$hashMode] Хешей=$hashCount"
-                updateLog("config_info", "$sourceLabel, потоков=$totalWorkers", 1)
+                val configInfo = if (teamsMode) {
+                    "VK Teams: потоков=$totalWorkers, звонков=${totalWorkers / 9}"
+                } else {
+                    "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers"
+                }
+                updateLog("config_info", configInfo, 1)
 
 
                 // CRITICAL FIX: Use nativeLibraryDir with extractNativeLibs="true"
@@ -454,8 +494,9 @@ object TunnelManager {
                 } else {
                     cmd += listOf("-vk", hashList.joinToString(","))
                 }
+                if (accountMode) cmd += listOf("-account-per-hash", accountPerHash.toString())
 
-                if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
+                if (!teamsMode && params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
                     cmd.add("-vk-anon-path")
                     cmd.add(params.vkAnonPath)
                     updateLog("vk_anon_path", "[КЛИЕНТ] Режим VK: ${params.vkAnonPath}", 1, false)
@@ -463,8 +504,12 @@ object TunnelManager {
 
                 cmd.add("-go-dns")
                 cmd.add(params.goDnsArg)
-                NetworkDns.current(appContext).takeIf { it.isNotEmpty() }?.let {
-                    cmd += listOf("-dns-fallback", it.joinToString(","))
+                // DNS текущей сети (оператор или роутер Wi-Fi): запасной, если
+                // выбранный DNS не отвечает, и основной для «Операторского».
+                val networkDns = NetworkDns.current(appContext)
+                if (networkDns.isNotEmpty()) {
+                    cmd.add("-dns-fallback")
+                    cmd.add(networkDns.joinToString(","))
                 }
 
                 cmd.add("-obfs")
@@ -486,8 +531,41 @@ object TunnelManager {
                     )
                 }
 
-                if (params.turnTcp) {
-                    cmd.add("-turn-tcp")
+                val turnTransport = SettingsStore.normalizeTurnTransport(params.turnTransport)
+                cmd.add("-turn-transport")
+                cmd.add(turnTransport)
+                val turnHosts = params.turnHosts.trim()
+                if (turnHosts.isNotEmpty()) {
+                    cmd.add("-turn")
+                    cmd.add(turnHosts)
+                }
+                updateLog(
+                    "turn_transport",
+                    "[СЕТЬ] TURN: ${turnTransport.uppercase()}" +
+                        if (turnHosts.isNotEmpty()) ", свои адреса: $turnHosts" else "",
+                    1,
+                    false
+                )
+
+                // Проверка соединения через VK: сама, если туннель не
+                // поднимается, и по кнопке (файл-триггер, Go опрашивает его раз в секунду).
+                val triggerFile = java.io.File(appContext.cacheDir, "diag.trigger")
+                diagTriggerFile = triggerFile
+                if (pendingManualDiag) {
+                    pendingManualDiag = false
+                    runCatching { triggerFile.writeText("1") }
+                } else {
+                    runCatching { triggerFile.delete() }
+                }
+                cmd.add("-diag-trigger")
+                cmd.add(triggerFile.absolutePath)
+                if (params.diagPorts.isNotBlank()) {
+                    cmd.add("-diag-ports")
+                    cmd.add(params.diagPorts)
+                }
+                if (params.diagKey.isNotBlank()) {
+                    cmd.add("-diag-key")
+                    cmd.add(params.diagKey)
                 }
 
                 val mode = SettingsStore.normalizeConnectionMode(params.connectionMode)
@@ -528,7 +606,29 @@ object TunnelManager {
                         stats.value = "VK: вход в звонок…"
                         updateLog("vk_auth_start", "[VK Auth] Вход в звонок…", 5, false)
                         setConnectionPipelineCurrent(ConnectionStep.VK)
-                        val credsByHash = VkAuthWebViewManager.authenticateAll(appContext, hashList)
+                        endedVkHashes.value = emptyList()
+                        val credsByHash = try {
+                            VkAuthWebViewManager.authenticateAll(appContext, hashList)
+                        } finally {
+                            endedVkHashes.value = hashList.filter { VkCallLiveness.isConfirmedEnded(it) }
+                        }
+                        // Недоступные звонки пропущены - Go-клиент получает только
+                        // живые ссылки, и потоки считаются по ним.
+                        val liveHashes = hashList.filter { stripVkUrlStatic(it.trim()) in credsByHash }
+                        if (liveHashes.isNotEmpty() && liveHashes.size < hashList.size) {
+                            val vkIdx = cmd.indexOf("-vk")
+                            if (vkIdx >= 0) cmd[vkIdx + 1] = liveHashes.joinToString(",")
+                            val nIdx = cmd.indexOf("-n")
+                            if (nIdx >= 0) {
+                                cmd[nIdx + 1] = SettingsStore.accountWorkers(liveHashes.size, accountPerHash).toString()
+                            }
+                            updateLog(
+                                "vk_auth_skipped",
+                                "[VK Auth] Недоступно звонков: ${hashList.size - liveHashes.size} из ${hashList.size}, подключаюсь через ${liveHashes.size}",
+                                5,
+                                true
+                            )
+                        }
                         val credsFile = VkAuthWebViewManager.writeCredsFile(appContext, credsByHash)
                         cmd.add("-vk-creds-file")
                         cmd.add(credsFile.absolutePath)
@@ -562,6 +662,7 @@ object TunnelManager {
 
                 process = pb.start()
                 processStartedAtMs = System.currentTimeMillis()
+                if (!screenOn) writeGoCommand("SCREEN_OFF")
                 wrapAuthTimeoutCount = 0
                 lastActiveAtMs = 0L
                 lastStatsReceivedAtMs = System.currentTimeMillis()
@@ -605,6 +706,7 @@ object TunnelManager {
         transportRestartInProgress = false
         isConnecting.value = false
         markRunning(false)
+        interruptDiagnostics()
         if (stats.value == "Подключение…" ||
             stats.value.startsWith("VK:") ||
             stats.value == "Запуск туннеля…"
@@ -690,6 +792,18 @@ object TunnelManager {
                         return@forEachLine
                     }
 
+                    // Проверка соединения: машинные события и её же строки лога
+                    // разбираем здесь, до эвристик ниже (в тексте шагов бывают
+                    // «timeout», «refused» и т.п., которые не должны их запускать).
+                    if (lineTrim.startsWith(ConnectionDiagnostics.LINE_PREFIX)) {
+                        onDiagnosticsEvent(lineTrim)
+                        return@forEachLine
+                    }
+                    if (lineTrim.startsWith("[ДИАГ]")) {
+                        logDiagnosticsLine(lineTrim)
+                        return@forEachLine
+                    }
+
                     val isError = lineTrim.contains("Ошибка", true) || lineTrim.contains("error", true) || lineTrim.contains("FAIL", true) || lineTrim.contains("timeout", true) || lineTrim.contains("refused", true) || lineTrim.contains("FATAL_AUTH", true)
 
                     // 0. FATAL AUTH — мгновенная остановка (пароль / срок / устройство)
@@ -761,6 +875,15 @@ object TunnelManager {
                                 writeCaptchaResult("error:invalid CAPTCHA_SOLVE format")
                             }
                         }
+                        return@forEachLine
+                    }
+
+                    // 0b. VK отключил анонимный вход: без аккаунта не подключиться,
+                    // ретраи бесполезны - останавливаемся и предлагаем войти в VK.
+                    if (lineTrim.startsWith("VK_ANON_DISABLED|")) {
+                        lastFatalError.value = VK_ANON_DISABLED_MESSAGE
+                        vkAnonDisabledPrompt.value = true
+                        handleCriticalError(VK_ANON_DISABLED_MESSAGE)
                         return@forEachLine
                     }
 
@@ -852,17 +975,6 @@ object TunnelManager {
                             }
                         }
 
-                        val downlinkMb = Regex("↓\\s*([\\d.,]+)").find(msg)
-                            ?.groupValues?.getOrNull(1)?.replace(",", ".")?.toDoubleOrNull()
-                        val uplinkMb = Regex("↑\\s*([\\d.,]+)").find(msg)
-                            ?.groupValues?.getOrNull(1)?.replace(",", ".")?.toDoubleOrNull()
-                        if (downlinkMb != null && uplinkMb != null) {
-                            if (downlinkMb > lastDownlinkMb) lastDownlinkChangedAtMs = now
-                            if (uplinkMb > lastUplinkMb) lastUplinkChangedAtMs = now
-                            lastDownlinkMb = downlinkMb
-                            lastUplinkMb = uplinkMb
-                        }
-
                         updateLog("stats", "[СТАТИСТИКА] $msg", 3, false)
                         return@forEachLine
                     }
@@ -876,7 +988,7 @@ object TunnelManager {
                             text = text.replace(Regex("\\s*\\([^)]+\\)\\s*"), " ").trim()
 
                             val isErr = text.contains("ошибка", true) ||
-                                text.contains("timeout", true) ||
+                                text.contains("таймаут", true) ||
                                 text.contains("не решил", true)
                             val stableKey = when {
                                 text.contains("старт") -> "captcha_auto_1"
@@ -890,43 +1002,19 @@ object TunnelManager {
                             updateLog(stableKey, "[КАПЧА AUTO] $text", 5, isErr)
                         }
 
-                        // ═══ RJS капча логи: [КАПЧА RJS] со стабильными ключами-шагами ═══
                         lineTrim.contains("[КАПЧА] RJS:") -> {
-                            // Удаляем тайминги и лишние скобки: (123мс), (diff=2), (общее время...)
                             var text = lineTrim.substringAfter("[КАПЧА] RJS:").trim()
                             text = text.replace(Regex("\\s*\\([^)]+\\)\\s*"), " ").trim()
-                            
-                            val stableKey = when {
-                                text.contains("Загрузка") || text.contains("fetch") -> "captcha_rjs_1"
-                                text.contains("PoW") -> "captcha_rjs_2"
-                                text.contains("осматривает") || text.contains("человек") -> "captcha_rjs_3"
-                                text.contains("captchaNotRobot") || text.contains("Отправка") -> "captcha_rjs_4"
-                                text.contains("endSession") -> "captcha_rjs_5"
-                                text.contains("решена") -> "captcha_rjs_6"
-                                else -> "captcha_rjs_${text.take(15).hashCode()}"
-                            }
-                            updateLog(stableKey, "[КАПЧА RJS] $text", 5, false)
+                            updateLog("captcha_rjs", "[КАПЧА RJS] $text", 5, text.contains("ошибка", true))
                         }
 
-                        // ═══ WV капча логи от Go: [КАПЧА WBV] со стабильными ключами ═══
                         lineTrim.contains("[КАПЧА] WBV:") -> {
                             var text = lineTrim.substringAfter("[КАПЧА] WBV:").trim()
                             text = text.replace(Regex("\\s*\\([^)]+\\)\\s*"), " ").trim()
-                            
-                            val isErr = text.contains("Ошибка")
-                            val stableKey = when {
-                                text.contains("Запрос") -> "captcha_wv_step_2" // Step 2 (после создания WV)
-                                text.contains("Токен") -> "captcha_wv_step_5"  // Step 5 (перед уничтожением)
-                                isErr -> "captcha_wv_err"
-                                else -> "captcha_wv_go_other"
-                            }
-                            updateLog(stableKey, "[КАПЧА WBV] $text", 5, isErr)
+                            val isErr = text.contains("Ошибка", true)
+                            updateLog(if (isErr) "captcha_wv_err" else "captcha_wv_go", "[КАПЧА WBV] $text", 5, isErr)
                         }
 
-                        lineTrim.contains("Старт") || lineTrim.contains("Ожидайте") -> {
-                            updateLog("creds_start", "[ВК] Получение учетных данных...", 2, false)
-                            setConnectionPipelineCurrent(ConnectionStep.VK)
-                        }
                         lineTrim.contains("Креды получены") ->
                             updateLog("creds_lifetime", lineTrim, 2, false)
                         lineTrim.contains("Креды OK") || lineTrim.contains("Первые креды") -> {
@@ -935,7 +1023,7 @@ object TunnelManager {
                             advanceConnectionPipeline(ConnectionStep.VK, ConnectionStep.WRAP)
                         }
                         lineTrim.contains("Решаю VK Smart Captcha") -> {
-                            updateLog("captcha_start", "[КАПЧА] Решение капчи...", 5, false)
+                            updateLog("captcha_start", "[КАПЧА] Решаю капчу…", 5, false)
                             markConnectionPipelineCaptchaRequired()
                         }
                         lineTrim.contains("Smart Captcha решена") -> {
@@ -979,19 +1067,19 @@ object TunnelManager {
                             advanceConnectionPipeline(ConnectionStep.TURN, ConnectionStep.DTLS)
                         }
                         lineTrim.contains("[ПРЯМОЙ]") -> {
-                            // Raw/no-DTLS: RTP-obfs AEAD напрямую поверх TURN, без DTLS вообще —
-                            // шаг DTLS в пайплайне мгновенно завершается, а не показывает хендшейк,
-                            // которого в этом режиме реально нет (см. session.go, ветка NoDTLS/RawMode).
+                            // Режим без DTLS: хендшейка нет, шаг DTLS сразу завершён.
+                            updateLog("dtls_ok", "[ПРЯМОЙ] " + lineTrim.substringAfter("[ПРЯМОЙ]").trim(), 1, false)
                             advanceConnectionPipeline(ConnectionStep.DTLS, ConnectionStep.WORKERS)
                         }
                         lineTrim.contains("[DTLS] Рукопожатие") -> {
-                            updateLog("dtls_start", "[DTLS] Рукопожатие (Handshake)...", 1, false)
+                            updateLog("dtls_start", "[DTLS] " + lineTrim.substringAfter("[DTLS]").trim(), 1, false)
                         }
-                        lineTrim.contains("DTLS ОК") -> {
-                            updateLog("dtls_ok", "[DTLS] Соединение установлено ✓", 1, false)
+                        lineTrim.contains("[DTLS] Соединение") -> {
+                            updateLog("dtls_ok", "[DTLS] " + lineTrim.substringAfter("[DTLS]").trim(), 1, false)
                             advanceConnectionPipeline(ConnectionStep.DTLS, ConnectionStep.WORKERS)
                         }
                         lineTrim.contains("[READY]") -> {
+                            updateLog("ready", "[READY] " + lineTrim.substringAfter("[READY]").trim(), 1, false)
                             advanceConnectionPipeline(ConnectionStep.WORKERS, transportPipelineStep())
                         }
                         
@@ -1001,6 +1089,9 @@ object TunnelManager {
                         // "FAILED") ложно триггерил connectionErrorHint() с подсказкой
                         // "Сервер отклонил подключение", хотя сервер тут вообще не при чём.
                         isError && !lineTrim.contains("[RAW-DIAG") -> {
+                            // Полный текст ошибки - в logcat (попадает в «Экспорт логов»):
+                            // в UI ошибки воркеров группируются и сокращаются.
+                            android.util.Log.w("GoClient", lineTrim.replace(LONG_SECRET, "<…>").take(400))
                             val pipeParts = lineTrim.split(" | ", limit = 2)
                             val mainLine = pipeParts[0]
                             val goHint = pipeParts.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
@@ -1065,8 +1156,7 @@ object TunnelManager {
                             }
                             val ip = fields["IP"].orEmpty()
                             val dnsCsv = fields["DNS"].orEmpty()
-                            val mtu = fields["MTU"]?.toIntOrNull() ?: 1350
-                            val rawParams = currentParams
+                            val mtu = fields["MTU"]?.toIntOrNull() ?: 1280
                             val rawCtx = lastContext?.get()
                             if (ip.isEmpty() || rawCtx == null) {
                                 failConnectionPipeline(ConnectionStep.RAW)
@@ -1158,7 +1248,7 @@ object TunnelManager {
                             }
                         }
                         return@forEachLine
-                    } else if (lineTrim.isNotEmpty() && !lineTrim.contains("ВОРКЕР") && !lineTrim.contains("ПИНГ") && !lineTrim.contains("Байт/сек")) {
+                    } else if (lineTrim.isNotEmpty() && !lineTrim.contains("ВОРКЕР")) {
                         // Если строка вообще ни подо что не подошла (например, panic или linker error)
                         // [RAW-DIAG] из go_client (см. rawDiagf в go_client/raw_diag.go) — в обычном
                         // (не подробном) режиме в UI-лог НЕ идут, только в logcat (см. ниже), иначе
@@ -1197,12 +1287,79 @@ object TunnelManager {
                 }
                 if (process === observedProcess) {
                     process = null
+                    interruptDiagnostics()
                     if (!transportRestartInProgress) {
                         markRunning(false)
                     }
                 }
             }
         }
+    }
+
+    private fun onDiagnosticsEvent(line: String) {
+        val next = ConnectionDiagnostics.apply(diagnostics.value, line) ?: return
+        diagnostics.value = next
+        if (next.running || next.verdict == null) return
+        // Сервер прямо ответил, что пароль не подходит, - воркеры будут
+        // биться впустую. Останавливаемся с понятной причиной.
+        if (next.isFatalPasswordVerdict && activeWorkers.value <= 0) {
+            handleCriticalError("\uD83D\uDD12 ${next.verdict.title}. Воркеры остановлены.")
+        }
+    }
+
+    private fun logDiagnosticsLine(line: String) {
+        val text = line.removePrefix("[ДИАГ]").trim()
+        val key = when {
+            text.startsWith("═") -> "diag_head"
+            text.startsWith("Итог:") -> "diag_result"
+            else -> "diag_" + text.drop(2).substringBefore(':').trim().hashCode()
+        }
+        val isError = text.startsWith("✗") ||
+            (key == "diag_result" && diagnostics.value.verdict?.severity == DiagSeverity.ERROR)
+        updateLog(key, "[ДИАГ] $text", 3, isError)
+    }
+
+    /**
+     * Запустить проверку соединения. Если Go-процесс работает - сразу (через
+     * файл-триггер); если нет - вернёт false, и проверка стартует вместе со
+     * следующим подключением.
+     */
+    fun requestDiagnostics(): Boolean {
+        val proc = process
+        val trigger = diagTriggerFile
+        if (proc != null && proc.isAlive && trigger != null) {
+            val ok = runCatching { trigger.writeText("1") }.isSuccess
+            if (ok) diagnostics.value = diagnostics.value.copy(requested = true)
+            return ok
+        }
+        pendingManualDiag = true
+        diagnostics.value = DiagnosticsState(requested = true)
+        return false
+    }
+
+    /** Go-процесс ушёл посреди проверки - события `end` уже не будет. */
+    private fun interruptDiagnostics() {
+        pendingManualDiag = false
+        val d = diagnostics.value
+        if (!d.running && !d.requested) return
+        diagnostics.value = if (d.steps.isEmpty() && d.verdict == null) {
+            DiagnosticsState()
+        } else {
+            d.copy(
+                running = false,
+                requested = false,
+                finishedAtMs = System.currentTimeMillis(),
+                steps = d.steps.map {
+                    if (it.state == DiagStepState.RUNNING) it.copy(state = DiagStepState.SKIP, text = "прервано") else it
+                },
+            )
+        }
+    }
+
+    fun dismissDiagnostics() {
+        if (diagnostics.value.running) return
+        pendingManualDiag = false
+        diagnostics.value = DiagnosticsState()
     }
 
     private fun handleCriticalError(message: String) {
@@ -1310,21 +1467,6 @@ object TunnelManager {
             now - lastStatsReceivedAtMs <= maxAgeMs
     }
 
-    fun hasDownlinkTrafficSince(sinceMs: Long): Boolean = lastDownlinkChangedAtMs >= sinceMs
-
-    fun hasHealthyRestartSince(sinceMs: Long, unansweredGraceMs: Long = 10_000L): Boolean {
-        val now = System.currentTimeMillis()
-        val transportReady = running.value &&
-            activeWorkers.value > 0 &&
-            lastActiveAtMs >= sinceMs &&
-            lastStatsReceivedAtMs >= sinceMs
-        if (!transportReady) return false
-        val unansweredTraffic = lastUplinkChangedAtMs >= sinceMs &&
-            lastDownlinkChangedAtMs < lastUplinkChangedAtMs &&
-            now - lastUplinkChangedAtMs >= unansweredGraceMs
-        return !unansweredTraffic
-    }
-
     fun reconnectAll(reason: String, force: Boolean = false, preserveVpn: Boolean = false) {
         val params = currentParams ?: return
         val context = lastContext?.get() ?: return
@@ -1369,7 +1511,6 @@ object TunnelManager {
                     processStartedAtMs = 0L
                     lastActiveAtMs = 0L
                     lastStatsReceivedAtMs = 0L
-                    resetTransportTrafficHealth()
                     markRunning(false)
                     config.value = null
                     start(context, params, isSwitching = true)
@@ -1402,13 +1543,6 @@ object TunnelManager {
 
     fun resume() {
         restartTransport("сеть появилась", force = true)
-    }
-
-    private fun resetTransportTrafficHealth() {
-        lastUplinkMb = 0.0
-        lastDownlinkMb = 0.0
-        lastUplinkChangedAtMs = 0L
-        lastDownlinkChangedAtMs = 0L
     }
 
     private suspend fun awaitRawTunReady(timeoutMs: Long = 20_000L) {
@@ -1540,10 +1674,6 @@ object TunnelManager {
         isConnecting.value = false
     }
 
-    private fun log(message: String) {
-        updateLog("internal_${message.hashCode()}", message, 50, false)
-    }
-
     fun stop(force: Boolean = false) {
         if (!force && isConnecting.value && !running.value) {
             val age = System.currentTimeMillis() - connectingStartedAtMs
@@ -1571,6 +1701,7 @@ object TunnelManager {
         markRunning(false)
         isConnecting.value = false
         activeWorkers.value = 0
+        interruptDiagnostics()
         // При ошибке шага оставляем схему с крестиком; иначе прячем.
         if (connectionPipeline.value.failed == null) {
             hideConnectionPipeline()
@@ -1593,6 +1724,10 @@ object TunnelManager {
             runCatching { wgHelperSnapshot?.stopTunnel() }
         }
     }
+
+    /** Режим работающего туннеля (vpn / rawtun / socks) или null, если туннеля нет. */
+    fun currentConnectionMode(): String? =
+        currentParams?.connectionMode?.let { SettingsStore.normalizeConnectionMode(it) }
 
     fun reloadWireGuard() {
         if (running.value && currentParams?.isSocksMode != true) {
@@ -1625,19 +1760,19 @@ object TunnelManager {
             val token = when (mode) {
                 "auto" -> solveSingleAutoWebViewCaptcha(redirectUri, sessionToken)
                 "manual" -> {
-                    updateLog("captcha_wv_step_1", "[КАПЧА WBV] Создание ручного WebView...", 5, false)
+                    updateLog("captcha_wv_step_1", "[КАПЧА WBV] Открываю WebView для ручного решения", 5, false)
                     ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
                 }
                 else -> {
                     if (currentCaptchaSolveMethod == "auto") {
                         solveAutoWebViewCaptcha(ctx, redirectUri, sessionToken)
                     } else {
-                        updateLog("captcha_wv_step_1", "[КАПЧА WBV] Создание ручного WebView...", 5, false)
+                        updateLog("captcha_wv_step_1", "[КАПЧА WBV] Открываю WebView для ручного решения", 5, false)
                         ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
                     }
                 }
             }
-            updateLog("captcha_wv_step_4", "[КАПЧА WBV] Капча решена ✓", 5, false)
+            updateLog("captcha_wv_step_4", "[КАПЧА WBV] Капча решена", 5, false)
             writeCaptchaResult(token)
         } catch (e: IllegalStateException) {
             val errorMsg = e.message ?: "WV state error"
@@ -1647,7 +1782,7 @@ object TunnelManager {
             updateLog("captcha_wv_err", "[КАПЧА WBV] Таймаут WebView", 5, true)
             writeCaptchaResult("error:timeout")
         } catch (e: kotlin.coroutines.cancellation.CancellationException) {
-            updateLog("captcha_wv_err", "[КАПЧА WBV] Отменено", 5, true)
+            updateLog("captcha_wv_err", "[КАПЧА WBV] Отменено пользователем", 5, true)
             writeCaptchaResult("error:cancelled")
         } catch (e: Exception) {
             val errorMsg = e.message ?: "${e::class.simpleName}"
@@ -1658,14 +1793,14 @@ object TunnelManager {
         }
 
         // WebView уничтожен в finally блоке соответствующего менеджера.
-        updateLog("captcha_wv_step_6", "[КАПЧА WBV] WebView уничтожен", 5, false)
+        updateLog("captcha_wv_step_6", "[КАПЧА WBV] WebView закрыт", 5, false)
     }
 
     private suspend fun solveSingleAutoWebViewCaptcha(
         redirectUri: String,
         sessionToken: String
     ): String {
-        updateLog("captcha_wv_step_1", "[КАПЧА WBV] Авто WebView попытка 10с...", 5, false)
+        updateLog("captcha_wv_step_1", "[КАПЧА WBV] Автоматический WebView, ждём до 10 с", 5, false)
         return CaptchaWebViewManager.solveCaptchaAsync(redirectUri, sessionToken) { step ->
             updateLog("captcha_wv_auto_step", "[КАПЧА WBV] $step", 5, false)
         }
@@ -1677,20 +1812,20 @@ object TunnelManager {
         sessionToken: String
     ): String {
         for (attempt in 1..2) {
-            updateLog("captcha_wv_step_1", "[КАПЧА WBV] Авто WebView попытка $attempt/2...", 5, false)
+            updateLog("captcha_wv_step_1", "[КАПЧА WBV] Автоматический WebView, попытка $attempt/2", 5, false)
             try {
                 return CaptchaWebViewManager.solveCaptchaAsync(redirectUri, sessionToken) { step ->
                     updateLog("captcha_wv_auto_step", "[КАПЧА WBV] $step", 5, false)
                 }
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                updateLog("captcha_wv_timeout_$attempt", "[КАПЧА WBV] Авто таймаут 10с ($attempt/2)", 5, attempt == 2)
+                updateLog("captcha_wv_timeout_$attempt", "[КАПЧА WBV] Автоматически не решилась за 10 с ($attempt/2)", 5, attempt == 2)
                 if (attempt == 2) {
-                    updateLog("captcha_wv_fallback", "[КАПЧА WBV] 2 таймаута авто, открыт ручной WebView", 5, false)
+                    updateLog("captcha_wv_fallback", "[КАПЧА WBV] Автоматически не решилась, открыт ручной WebView", 5, false)
                     return ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
                 }
             } catch (e: IllegalStateException) {
                 if (e.message == CaptchaWebViewManager.ERROR_SLIDER_DETECTED) {
-                    updateLog("captcha_wv_fallback", "[КАПЧА WBV] Обнаружен слайдер, открыт ручной WebView", 5, false)
+                    updateLog("captcha_wv_fallback", "[КАПЧА WBV] Слайдер, открыт ручной WebView", 5, false)
                     return ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
                 }
                 throw e
@@ -1703,15 +1838,31 @@ object TunnelManager {
      * Записывает результат решения капчи в stdin Go-процесса.
      */
     private fun writeCaptchaResult(result: String) {
-        val proc = process
-        if (proc == null || !proc.isAlive) return
-        try {
-            val line = "CAPTCHA_RESULT|$result\n"
-            proc.outputStream.write(line.toByteArray(Charsets.UTF_8))
-            proc.outputStream.flush()
-        } catch (e: Exception) {
-            updateLog("captcha_write_err", "[КАПЧА] Ошибка записи: ${e.message}", 200, true)
+        if (!writeGoCommand("CAPTCHA_RESULT|$result")) {
+            updateLog("captcha_write_err", "[КАПЧА] Ошибка записи в процесс", 200, true)
         }
+    }
+
+    /** Одна строка-команда в stdin Go-процесса. false - процесса нет или запись не удалась. */
+    private fun writeGoCommand(command: String): Boolean {
+        val proc = process
+        if (proc == null || !proc.isAlive) return false
+        return synchronized(goStdinLock) {
+            runCatching {
+                proc.outputStream.write("$command\n".toByteArray(Charsets.UTF_8))
+                proc.outputStream.flush()
+            }.isSuccess
+        }
+    }
+
+    /**
+     * Экран выключился/включился. При выключенном экране Go шлёт keepalive
+     * реже, чтобы радио спало; при включении сразу проверяет все потоки.
+     */
+    fun setScreenOn(on: Boolean) {
+        if (screenOn == on) return
+        screenOn = on
+        writeGoCommand(if (on) "SCREEN_ON" else "SCREEN_OFF")
     }
 
     private suspend fun handleVkAuthRequired(hash: String) {
@@ -1722,7 +1873,13 @@ object TunnelManager {
         }
         updateLog("vk_auth_refresh", "[VK Auth] Обновление TURN для ${hash.take(8)}…", 5, false)
         try {
-            val result = VkAuthWebViewManager.authenticate(ctx, hash)
+            // Посреди сессии окно входа открываем только без сессии VK: с ней
+            // сбой - это сам звонок, и остальные ссылки продолжают работать.
+            val result = VkAuthWebViewManager.authenticate(
+                ctx,
+                hash,
+                allowInteractive = !VkAuthWebViewManager.hasVkSessionCookie()
+            )
             val creds = result.getOrElse {
                 writeTurnCredsError()
                 updateLog("vk_auth_refresh_fail", "[VK Auth] Ошибка: ${it.message}", 99, true)
@@ -1833,11 +1990,12 @@ object TunnelManager {
             appendLine("Протокол: ${p.protocol}")
             appendLine("Воркеров на хеш: ${p.workersPerHash}")
             appendLine("Маскировка: ${p.obfsMode}")
-            appendLine("VK auth: ${p.vkAuthMode} (${p.vkAnonPath})")
+            appendLine("VK auth: " + if (teamsActive) "VK Teams" else "${p.vkAuthMode} (${p.vkAnonPath})")
             appendLine("Captcha: ${p.captchaMode}/${p.captchaSolveMethod}")
             appendLine("DNS: ${p.goDnsArg}")
             appendLine("Без DTLS: ${p.noDtls}")
-            appendLine("TURN по TCP: ${p.turnTcp}")
+            appendLine("TURN-транспорт: ${p.turnTransport}")
+            appendLine("Свои TURN-адреса: ${p.turnHosts.ifBlank { "нет" }}")
             append("Подробные логи: ${p.detailedLogs}")
         }
     }
@@ -2011,6 +2169,11 @@ object TunnelManager {
         "[WRAP] Handshake не подтвердился ($count). " +
             "Возможно: неверный пароль, сервер недоступен, UDP режет оператор или wdtt-server не запущен"
 
+    /** Длинные токены/креды в тексте ошибок Go не пишем в logcat. */
+    private val LONG_SECRET = Regex("""[A-Za-z0-9_$+/=-]{32,}""")
+
+    private val IP_PORT = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}\b""")
+
     private fun shortenWorkerError(line: String): String {
         val attempt = Regex("попытка\\s+(\\d+)", RegexOption.IGNORE_CASE)
             .find(line)?.groupValues?.getOrNull(1)
@@ -2025,13 +2188,13 @@ object TunnelManager {
             lower.contains("wrap_auth_timeout") || lower.contains("dtls timeout") ->
                 "WRAP/DTLS не подтверждён"
             lower.contains("context canceled") ->
-                "DTLS handshake прерван"
+                "соединение прервано"
             lower.contains("connection refused") ->
                 "сервер отклонил подключение"
             lower.contains("connection reset") ->
                 "сервер сбросил соединение"
             lower.contains("timeout") || lower.contains("deadline") ->
-                "таймаут DTLS handshake"
+                "таймаут"
             lower.contains("turn квота") || lower.contains("quota") ->
                 "исчерпана квота TURN"
             lower.contains("turn allocate") ->
@@ -2041,9 +2204,11 @@ object TunnelManager {
             else ->
                 line.substringAfter(": ", line).take(96)
         }
+        val address = IP_PORT.find(line)?.value
         return buildString {
             append(prefix)
             append(core)
+            if (address != null && !core.contains(address)) append(" - $address")
             if (attempt != null) append(" (попытка $attempt)")
         }
     }
@@ -2079,11 +2244,14 @@ object TunnelManager {
             lower.contains("lookup") || lower.contains("no such host") ->
                 "DNS не резолвит адрес — смените DNS в ⚙️ → Сеть"
             lower.contains("turn квота") || lower.contains("quota") || lower.contains("486") ->
-                "VK исчерпал TURN-слоты — уменьшите число потоков или смените VK-хеш"
+                if (teamsActive) "VK исчерпал TURN-слоты - уменьшите число потоков"
+                else "VK исчерпал TURN-слоты - уменьшите число потоков или смените VK-хеш"
             lower.contains("turn allocate") ->
-                "Ошибка TURN relay — VK может резать UDP; попробуйте другой хеш или режим капчи"
+                if (teamsActive) "Ошибка TURN relay - VK может резать UDP; попробуйте TURN по TCP"
+                else "Ошибка TURN relay - VK может резать UDP; попробуйте другой хеш или режим капчи"
             lower.contains("rate limit") || lower.contains("flood") || lower.contains("error 29") ->
-                "VK временно ограничил запросы — подождите или смените IP/хеш"
+                if (teamsActive) "VK временно ограничил запросы - подождите или смените IP"
+                else "VK временно ограничил запросы - подождите или смените IP/хеш"
             lower.contains("rtp aead") || lower.contains("auth failed") ->
                 "Ошибка WRAP/RTP — неверный пароль или несовместимая версия сервера"
             lower.contains("timeout") || lower.contains("deadline") ->
@@ -2299,9 +2467,15 @@ data class TunnelParams(
     val socksPassword: String = "",
     /** Экспериментально: RTP-obfs AEAD без DTLS. Нужен сервер с -listen-direct, peer уже должен указывать на direct-порт. */
     val noDtls: Boolean = false,
-    /** TURN-relay по TCP вместо UDP — обход UDP-душения на некоторых сетях (напр. Ростелеком). */
-    val turnTcp: Boolean = false,
-    val detailedLogs: Boolean = false
+    /** Транспорт до TURN-relay VK: udp / tcp (TCP - обход UDP-душения, напр. Ростелеком). */
+    val turnTransport: String = SettingsStore.TURN_TRANSPORT_UDP,
+    /** Свои TURN-адреса вместо адресов VK (IP или IP:порт через запятую), пусто - адреса VK. */
+    val turnHosts: String = "",
+    val detailedLogs: Boolean = false,
+    /** Ключ диагностики сервера (dk= из ссылки), пусто - нет. */
+    val diagKey: String = "",
+    /** Порты сервера для проверки: "dtls=56000,direct=56002,raw=56003". */
+    val diagPorts: String = ""
 ) {
     /** Go поднимает локальный SOCKS5 (userspace WG) вместо Android GoBackend — верно и для socks, и для rawtun. */
     val isSocksMode: Boolean

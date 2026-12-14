@@ -25,7 +25,11 @@ data class ConnectionProfile(
     val password: String,
     val trafficMb: Double = 0.0,
     val groupId: String = "",
-    val useGlobalHashes: Boolean = vkHashes.isBlank()
+    val useGlobalHashes: Boolean = vkHashes.isBlank(),
+    /** Ключ диагностики сервера (dk= из ссылки бота), пусто - нет. */
+    val diagKey: String = "",
+    val rawPort: Int? = null,
+    val directPort: Int? = null,
 )
 
 data class ProfileGroup(
@@ -64,6 +68,10 @@ class ProfilesStore(context: Context) {
         private fun useGlobalHashesKey(id: String) = booleanPreferencesKey("profile_use_global_hashes_$id")
         private fun trafficKey(id: String) = androidx.datastore.preferences.core.doublePreferencesKey("profile_traffic_$id")
         private fun groupIdKey(id: String) = stringPreferencesKey("profile_group_id_$id")
+        private fun diagKeyKey(id: String) = stringPreferencesKey("profile_diag_key_enc_$id")
+
+        private fun rawPortKey(id: String) = intPreferencesKey("profile_raw_port_$id")
+        private fun directPortKey(id: String) = intPreferencesKey("profile_direct_port_$id")
 
         private const val GROUPS_IDS_KEY = "groups_ids"
         private fun groupsIdsKey() = stringPreferencesKey(GROUPS_IDS_KEY)
@@ -103,7 +111,9 @@ class ProfilesStore(context: Context) {
                 val traffic = prefs[trafficKey(id)] ?: 0.0
                 val groupId = prefs[groupIdKey(id)] ?: ""
                 val useGlobal = prefs[useGlobalHashesKey(id)] ?: true
-                list.add(ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal))
+                val diagKey = secureStore.decrypt(prefs[diagKeyKey(id)] ?: "") ?: ""
+                list.add(ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal, diagKey,
+                    prefs[rawPortKey(id)], prefs[directPortKey(id)]))
             }
             list
         }
@@ -203,7 +213,7 @@ class ProfilesStore(context: Context) {
         try {
             val parsed = SubscriptionImport.fetch(trimmedUrl).getOrThrow()
             val groupName = parsed.subscriptionName?.trim()?.takeIf { it.isNotEmpty() }
-                ?: return@withContext Result.failure(IllegalArgumentException("В JSON нужно поле subscriptionName"))
+                ?: return@withContext Result.failure(IllegalArgumentException("В подписке не указано название"))
             importProfilesToGroup(groupName, parsed.profiles, fromSubscription = true)
             val groupId = findGroupByName(groupName)?.id ?: ""
             val id = UUID.randomUUID().toString()
@@ -338,6 +348,13 @@ class ProfilesStore(context: Context) {
             prefs[trafficKey(profile.id)] = profile.trafficMb
             prefs[groupIdKey(profile.id)] = profile.groupId
             prefs[useGlobalHashesKey(profile.id)] = profile.useGlobalHashes
+            profile.rawPort?.let { prefs[rawPortKey(profile.id)] = it } ?: prefs.remove(rawPortKey(profile.id))
+            profile.directPort?.let { prefs[directPortKey(profile.id)] = it } ?: prefs.remove(directPortKey(profile.id))
+            if (profile.diagKey.isBlank()) {
+                prefs.remove(diagKeyKey(profile.id))
+            } else {
+                prefs[diagKeyKey(profile.id)] = secureStore.encrypt(profile.diagKey)
+            }
         }
     }
 
@@ -366,6 +383,9 @@ class ProfilesStore(context: Context) {
             prefs.remove(useGlobalHashesKey(id))
             prefs.remove(trafficKey(id))
             prefs.remove(groupIdKey(id))
+            prefs.remove(diagKeyKey(id))
+            prefs.remove(rawPortKey(id))
+            prefs.remove(directPortKey(id))
         }
     }
 
@@ -441,7 +461,9 @@ class ProfilesStore(context: Context) {
         val traffic = prefs[trafficKey(id)] ?: 0.0
         val groupId = prefs[groupIdKey(id)] ?: ""
         val useGlobal = prefs[useGlobalHashesKey(id)] ?: hashes.isBlank()
-        return ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal)
+        val diagKey = secureStore.decrypt(prefs[diagKeyKey(id)] ?: "") ?: ""
+        return ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal, diagKey,
+                    prefs[rawPortKey(id)], prefs[directPortKey(id)])
     }
 
     suspend fun incrementProfileTraffic(id: String, additionalTrafficMb: Double) = withContext(Dispatchers.IO) {

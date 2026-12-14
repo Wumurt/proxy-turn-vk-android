@@ -769,12 +769,17 @@ private fun PasswordDetailsSheet(
     var unbindingDeviceId by remember(entry.password) { mutableStateOf<String?>(null) }
 
     val qwdttLink = remember(entry, host, port) {
-        val peer = "$host:$port"
+        val peer = com.wdtt.client.PeerAddress.withPort(host, entry.dtlsPort ?: port)
         val nameEsc = URLEncoder.encode(entry.label.ifBlank { entry.password }, "UTF-8")
         val peerEsc = URLEncoder.encode(peer, "UTF-8")
         val hashesEsc = URLEncoder.encode(entry.vkHash, "UTF-8")
         val passEsc = URLEncoder.encode(entry.password, "UTF-8")
-        "qwdtt://config?name=$nameEsc&peer=$peerEsc&hashes=$hashesEsc&workers=18&port=9000&pass=$passEsc"
+        buildString {
+            append("qwdtt://config?name=$nameEsc&peer=$peerEsc&hashes=$hashesEsc&workers=18&port=9000&pass=$passEsc")
+            if (entry.diagKey.isNotBlank()) append("&dk=" + URLEncoder.encode(entry.diagKey, "UTF-8"))
+            entry.rawPort?.let { append("&raw=$it") }
+            entry.directPort?.let { append("&direct=$it") }
+        }
     }
     val wdttLink = remember(entry, host, port) {
         // wdtt://<server_ip>:<dtls_port>:<wg_port>:<local_port>:<password>:<vk_hash>
