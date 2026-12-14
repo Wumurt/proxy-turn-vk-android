@@ -171,11 +171,13 @@ func main() {
 	deviceID := flag.String("device-id", "unknown", "уникальный ID устройства")
 	connPassword := flag.String("password", "", "пароль подключения")
 	captchaMode := flag.String("captcha-mode", "auto", "режим обхода капчи (auto/wv/rjs)")
-	vkAuthMode := flag.String("vk-auth", "anonymous", "режим VK авторизации (account/anonymous)")
+	vkAuthMode := flag.String("vk-auth", "anonymous", "режим VK авторизации (account/anonymous/teams)")
 	vkAnonPath := flag.String("vk-anon-path", "vkcalls", "анонимный путь VK TURN (vkcalls/legacy)")
 	vkCredsFile := flag.String("vk-creds-file", "", "файл с TURN кредами от аккаунта VK")
+	dnsFallback := flag.String("dns-fallback", "", "DNS текущей сети через запятую")
 	goDNS := flag.String("go-dns", "yandex", "DNS для VK (yandex/cloudflare/google, doh-yandex/doh-cloudflare/doh-google, custom:IP или doh:URL)")
 	obfsMode := flag.String("obfs", "audio", "режим обфускации (audio/video)")
+	teamsCache := flag.String("teams-cache", "", "файл кэша учётных данных VK Teams")
 	checkHashes := flag.Bool("check-hashes", false, "проверить VK-хеши и выйти")
 	connMode := flag.String("mode", "vpn", "режим клиента (vpn|socks|rawtun)")
 	socksAddr := flag.String("socks", "127.0.0.1:1080", "локальный SOCKS5 (только -mode socks)")
@@ -199,7 +201,7 @@ func main() {
 			log.Fatal("[SOCKS] Логин и пароль должны быть не длиннее 255 байт")
 		}
 	}
-	setupGlobalResolver(*goDNS)
+	setupGlobalResolver(*goDNS, parseDNSFallback(*dnsFallback))
 	activeCaptchaMode := setCaptchaMode(*captchaMode)
 	activeVkAuthMode := setVkAuthMode(*vkAuthMode)
 	activeVkAnonPath := setVkAnonPath(*vkAnonPath)
@@ -210,6 +212,9 @@ func main() {
 
 	hashes := ParseHashes(*vkHash)
 	if *checkHashes {
+		if activeVkAuthMode == vkAuthModeTeams {
+			log.Fatal("[CHECK] Для проверки ссылок нужен -vk-auth account или anonymous")
+		}
 		if len(hashes) == 0 {
 			log.Fatal("[CHECK] Нужен -vk со списком хешей")
 		}
@@ -227,8 +232,12 @@ func main() {
 		log.Printf("[КЛИЕНТ] VK anon path: %s", activeVkAnonPath)
 	}
 
-	if *peerAddr == "" || *vkHash == "" {
-		log.Fatal("[КЛИЕНТ] Нужны -peer и -vk")
+	if activeVkAuthMode == vkAuthModeTeams {
+		setTeamsCacheFile(*teamsCache)
+		hashes = []string{teamsLinkPlaceholder}
+	}
+	if *peerAddr == "" {
+		log.Fatal("[КЛИЕНТ] Нужен -peer")
 	}
 
 	peer, err := net.ResolveUDPAddr("udp", *peerAddr)
@@ -252,6 +261,9 @@ func main() {
 
 	// Лимит воркеров
 	maxWorkers := 108
+	if activeVkAuthMode == vkAuthModeTeams {
+		maxWorkers = 6 * workersPerGroup
+	}
 	if *numW > maxWorkers {
 		*numW = maxWorkers
 	}
@@ -468,6 +480,9 @@ func main() {
 		}
 	}()
 
+	if activeVkAuthMode == vkAuthModeTeams {
+		enableTeamsUseTracking()
+	}
 	var wg sync.WaitGroup
 	workerIDCounter := 1
 

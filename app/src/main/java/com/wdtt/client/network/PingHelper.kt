@@ -6,12 +6,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.CancellationException
 import java.io.BufferedReader
 import java.io.InputStreamReader
 
 object PingHelper {
+    private val teamsPingLock = Mutex()
     val pingResults = androidx.compose.runtime.mutableStateMapOf<String, Long>()
     val pingingState = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
 
@@ -22,6 +24,9 @@ object PingHelper {
     suspend fun measurePing(context: android.content.Context, profile: ConnectionProfile): Long = withContext(Dispatchers.IO) {
         android.util.Log.d("PingHelper", "=== Starting ping for profile: ${profile.id} peer=${profile.peer} ===")
         var process: Process? = null
+        val store = SettingsStore(context)
+        val teams = store.vkAuthMode.first() == SettingsStore.VK_TEAMS
+        if (teams) teamsPingLock.lock()
         try {
             val binaryPath = context.applicationInfo.nativeLibraryDir + "/libclient.so"
             val binaryFile = java.io.File(binaryPath)
@@ -31,18 +36,9 @@ object PingHelper {
             }
             android.util.Log.d("PingHelper", "Binary exists: ${binaryFile.canExecute()}")
 
-            // We use the first hash if there are multiple
-            android.util.Log.d("PingHelper", "Raw vkHashes: '${profile.vkHashes}' (len=${profile.vkHashes.length})")
-            val parts = profile.vkHashes.split(Regex("[,\\s\\n]+"))
-            android.util.Log.d("PingHelper", "Split parts: $parts")
-            val firstHash = parts.firstOrNull { it.isNotBlank() } ?: ""
-            if (firstHash.isBlank()) {
-                android.util.Log.e("PingHelper", "No valid hash found in vkHashes='${profile.vkHashes}'")
-                return@withContext -1L
-            }
-            android.util.Log.d("PingHelper", "Hash: ${firstHash.take(8)}... Peer: ${profile.peer}")
-
-            val store = SettingsStore(context)
+            val firstHash = profile.vkHashes.split(Regex("[,\\s]+"))
+                .firstOrNull { it.isNotBlank() }.orEmpty()
+            if (!teams && firstHash.isBlank()) return@withContext -1L
             val manualPorts = store.manualPortsEnabled.first()
             val defaultPort = if (manualPorts) store.serverDtlsPort.first() else 56000
             val peerWithPort = PeerAddress.ensurePort(profile.peer, defaultPort)
@@ -52,10 +48,18 @@ object PingHelper {
                 binaryPath,
                 "-ping-only",
                 "-peer", peerWithPort,
-                "-vk", firstHash,
                 "-password", profile.password,
                 "-go-dns", goDnsArg,
             )
+            if (teams) {
+                val pingCache = store.teamsCacheFile().resolveSibling("vk-teams-ping.json")
+                cmd += listOf("-vk-auth", SettingsStore.VK_TEAMS, "-teams-cache", pingCache.absolutePath)
+            } else {
+                cmd += listOf("-vk", firstHash)
+            }
+            NetworkDns.current(context).takeIf { it.isNotEmpty() }?.let {
+                cmd += listOf("-dns-fallback", it.joinToString(","))
+            }
             android.util.Log.d("PingHelper", "Command: ${cmd.joinToString(" ") { if (it == profile.password) "***" else it }}")
 
             val processBuilder = ProcessBuilder(cmd)
@@ -115,6 +119,7 @@ object PingHelper {
             android.util.Log.e("PingHelper", "Exception during ping", e)
         } finally {
             process?.takeIf { it.isAlive }?.destroyForcibly()
+            if (teams) teamsPingLock.unlock()
         }
         return@withContext -1L
     }

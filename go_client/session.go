@@ -509,6 +509,9 @@ func RunSession(
 	}
 
 	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)
+	if getVkAuthMode() == vkAuthModeTeams {
+		confirmTeamsStored(getCacheID(creds.CacheStreamID))
+	}
 
 	// Регистрация в диспетчере
 	slot := &WorkerSlot{

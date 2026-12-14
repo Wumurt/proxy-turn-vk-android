@@ -23,6 +23,7 @@ object TunnelControl {
             val store = SettingsStore(appContext)
             val basePeer = store.peer.first()
             val hashes = store.vkHashes.first()
+            val vkAuthMode = store.vkAuthMode.first()
             val workers = store.workersPerHash.first()
             val port = store.listenPort.first()
             val password = store.connectionPassword.first()
@@ -40,7 +41,7 @@ object TunnelControl {
             val serverDtlsPort = if (manualPortsEnabled) store.serverDtlsPort.first() else 56000
             val peerWithPort = if (basePeer.isBlank()) basePeer else PeerAddress.ensurePort(basePeer, serverDtlsPort)
 
-            if (peerWithPort.isBlank() || hashes.isBlank() || password.isBlank()) {
+            if (peerWithPort.isBlank() || password.isBlank() || (vkAuthMode != SettingsStore.VK_TEAMS && hashes.isBlank())) {
                 return@launch
             }
 
@@ -48,6 +49,7 @@ object TunnelControl {
                 action = "START_FORCED"
                 putExtra("peer", peerWithPort)
                 putExtra("vk_hashes", hashes)
+                putExtra("vk_auth_mode", vkAuthMode)
                 putExtra("secondary_vk_hash", "")
                 putExtra("workers_per_hash", workers)
                 putExtra("port", port)

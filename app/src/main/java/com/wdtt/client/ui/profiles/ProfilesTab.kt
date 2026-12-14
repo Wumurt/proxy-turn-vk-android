@@ -140,6 +140,8 @@ fun ProfilesTab(
     val snackbarHostState = remember { SnackbarHostState() }
     var groupToExport by remember { mutableStateOf<ProfileGroup?>(null) }
     val globalHashes by settingsStore.globalVkHashes.collectAsStateWithLifecycle(initialValue = "")
+    val vkAuthMode by settingsStore.vkAuthMode.collectAsStateWithLifecycle(initialValue = SettingsStore.VK_TEAMS)
+    val vkTeams = vkAuthMode == SettingsStore.VK_TEAMS
 
     LaunchedEffect(requestCreateProfile) {
         if (requestCreateProfile) {
@@ -474,7 +476,7 @@ fun ProfilesTab(
         val port = portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000
         val password = passwordInput
         
-        if (name.isBlank() || peer.isBlank() || (!useGlobalHashesInput && hashes.isBlank()) || password.isBlank()) {
+        if (name.isBlank() || peer.isBlank() || (!vkTeams && !useGlobalHashesInput && hashes.isBlank()) || password.isBlank()) {
             editorVisible = true // Revert if validation fails
             return
         }
@@ -775,7 +777,7 @@ fun ProfilesTab(
                         }
                     }
 
-                    if (profile.vkHashes.isBlank()) {
+                    if (!vkTeams && profile.vkHashes.isBlank()) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),
@@ -1392,7 +1394,8 @@ fun ProfilesTab(
                 androidx.compose.runtime.key(profile.id) {
                     val isActive = profile.id == currentProfileId
                     val effectiveHashes = if (profile.useGlobalHashes) globalHashes.ifEmpty { profile.vkHashes } else profile.vkHashes
-                    val hasIssue = effectiveHashes.isBlank() || profile.password.isBlank()
+                    val needsHash = !vkTeams && effectiveHashes.isBlank()
+                    val hasIssue = needsHash || profile.password.isBlank()
 
                     val dismissState = rememberDismissState(
                         confirmStateChange = { value ->
@@ -1736,7 +1739,7 @@ fun ProfilesTab(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 val warnings = mutableListOf<String>()
-                                if (effectiveHashes.isBlank()) warnings.add("хеш не указан")
+                                if (needsHash) warnings.add("хеш не указан")
                                 if (profile.password.isBlank()) warnings.add("пароль не указан")
                                 Surface(
                                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),

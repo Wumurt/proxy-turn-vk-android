@@ -657,7 +657,7 @@ private fun PasswordFormSheet(
             )
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "VK хеши",
+                    "VK хеши (для подключения по ссылкам)",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -735,7 +735,6 @@ private fun PasswordFormSheet(
                     val maxDevices = maxDevicesInput.toIntOrNull()?.coerceAtLeast(1) ?: 1
                     onSubmit(label.trim(), combinedHashes, days, maxDevices)
                 },
-                enabled = combinedHashes.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(if (isEdit) "Сохранить" else "Создать")
@@ -847,13 +846,15 @@ private fun PasswordDetailsSheet(
                     clipboard.setText(AnnotatedString(qwdttLink))
                 },
             )
-            LinkRow(
-                label = "Ссылка WDTT (легаси)",
-                value = wdttLink,
-                onCopy = {
-                    clipboard.setText(AnnotatedString(wdttLink))
-                },
-            )
+            if (entry.vkHash.isNotBlank()) {
+                LinkRow(
+                    label = "Ссылка WDTT (легаси)",
+                    value = wdttLink,
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(wdttLink))
+                    },
+                )
+            }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 

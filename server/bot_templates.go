@@ -72,9 +72,8 @@ func parseTemplatePorts(raw string) (string, error) {
 	return raw, nil
 }
 
-// parseTemplateHash разбирает хеш так же, как ввод хеша в /new, но `-`
-// означает заглушку.
-func parseTemplateHash(raw string) (string, error) {
+// parseVkHashInput принимает хеши для ссылок VK или «-» для VK Teams.
+func parseVkHashInput(raw string) (string, error) {
 	hash := strings.ReplaceAll(raw, " ", "")
 	if hash == "-" {
 		return "", nil
@@ -116,7 +115,7 @@ func parseTemplateCommand(args []string) (string, *KeyTemplate, error) {
 	if len(args) > 4 {
 		// Хеши через запятую могут прийти с пробелами после запятых и
 		// разъехаться на несколько аргументов — склеиваем хвост обратно.
-		if tpl.VkHash, err = parseTemplateHash(strings.Join(args[4:], "")); err != nil {
+		if tpl.VkHash, err = parseVkHashInput(strings.Join(args[4:], "")); err != nil {
 			return "", nil, err
 		}
 	}

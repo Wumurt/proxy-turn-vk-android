@@ -21,8 +21,8 @@ android {
     defaultConfig {
         minSdk = 28
         targetSdk = 35
-        versionCode = 42
-        versionName = "1.4.4"
+        versionCode = 43
+        versionName = "1.5.0"
 
         // Серверный бинарник не лежит в APK — он скачивается из релиза и
         // сверяется с этой суммой. Пусто (обычная локальная сборка) = деплой

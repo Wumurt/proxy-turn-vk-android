@@ -29,6 +29,14 @@ class SettingsStore(context: Context) {
         /** Потоков в одной группе Go-клиента (workersPerGroup). */
         const val WORKERS_PER_VK_GROUP = 9
         const val MAX_VK_HASHES = 4
+        const val VK_TEAMS = "teams"
+        const val VK_TEAMS_MAX_WORKERS = 6 * WORKERS_PER_VK_GROUP
+
+        fun maxWorkersForVkMode(mode: String, hashCount: Int): Int = when (mode) {
+            VK_TEAMS -> VK_TEAMS_MAX_WORKERS
+            "account" -> VK_ACCOUNT_MAX_WORKERS
+            else -> maxAnonymousWorkers(hashCount)
+        }
 
         /** Макс. потоков: 27 на каждый хеш (1→27, 2→54, 3→81, 4→108). */
         fun maxAnonymousWorkers(hashCount: Int): Int {
@@ -88,6 +96,7 @@ class SettingsStore(context: Context) {
         private val CAPTCHA_SOLVE_METHOD = stringPreferencesKey("captcha_solve_method") // "manual" or "auto"
         private val CAPTCHA_WBV_SOLVE_METHOD = stringPreferencesKey("captcha_wbv_solve_method") // "manual" or "auto"
 
+        private val VK_TEAMS_ENABLED = booleanPreferencesKey("vk_teams_enabled")
         private val VK_AUTH_MODE = stringPreferencesKey("vk_auth_mode") // "account" or "anonymous"
         private val VK_ANON_PATH = stringPreferencesKey("vk_anon_path") // "vkcalls" or "legacy"
         private val GO_DNS_PRESET = stringPreferencesKey("go_dns_preset") // yandex/cloudflare/google/custom
@@ -370,7 +379,11 @@ class SettingsStore(context: Context) {
     // ═══ Captcha Solve Mode ═══
     val captchaMode: Flow<String> = dataStore.data.map { it[CAPTCHA_MODE] ?: "auto" }
     val captchaSolveMethod: Flow<String> = dataStore.data.map { it[CAPTCHA_SOLVE_METHOD] ?: "auto" }
-    val vkAuthMode: Flow<String> = dataStore.data.map { it[VK_AUTH_MODE] ?: "anonymous" }
+    val vkAuthMode: Flow<String> = dataStore.data.map {
+        if (it[VK_TEAMS_ENABLED] != false) VK_TEAMS else it[VK_AUTH_MODE] ?: "account"
+    }
+
+    fun teamsCacheFile() = appContext.noBackupFilesDir.resolve("vk-teams-turn.json")
     val vkAnonPath: Flow<String> = dataStore.data.map { it[VK_ANON_PATH] ?: "vkcalls" }
     val goDnsPreset: Flow<String> = dataStore.data.map { normalizeGoDnsPreset(it[GO_DNS_PRESET]) }
     val goDnsCustom: Flow<String> = dataStore.data.map { it[GO_DNS_CUSTOM] ?: "" }
@@ -681,6 +694,10 @@ class SettingsStore(context: Context) {
         dataStore.edit { prefs ->
             prefs[CAPTCHA_SOLVE_METHOD] = method
         }
+    }
+
+    suspend fun saveVkTeamsEnabled(enabled: Boolean) {
+        dataStore.edit { it[VK_TEAMS_ENABLED] = enabled }
     }
 
     suspend fun saveVkAuthMode(mode: String) {

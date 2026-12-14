@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"math/rand"
-	"net"
 	neturl "net/url"
 	"strconv"
 	"strings"
@@ -160,6 +159,9 @@ func getStreamCache(streamID int) *StreamCredentialsCache {
 func (c *StreamCredentialsCache) invalidate(streamID int) {
 	c.mutex.Lock()
 	c.creds = TurnCredentials{}
+	if getVkAuthMode() == vkAuthModeTeams {
+		dropTeamsStored(getCacheID(streamID))
+	}
 	c.mutex.Unlock()
 
 	c.errorCount.Store(0)
@@ -229,9 +231,17 @@ func vkDelayRandom(minMs, maxMs int) {
 // ─── Cached credential fetcher ───
 
 func getVkCredsCached(ctx context.Context, link string, streamID int) (string, string, []string, error) {
-	cache := getStreamCache(streamID)
-	cacheID := getCacheID(streamID)
+	source := fetchCachedVKCredentials
+	if getVkAuthMode() == vkAuthModeTeams {
+		source = fetchTeamsCredentials
+	}
+	return getStreamCache(streamID).getOrRefresh(ctx, link, streamID, source)
+}
 
+type credentialSource func(context.Context, string, int) (TurnCredentials, error)
+
+func (cache *StreamCredentialsCache) getOrRefresh(ctx context.Context, link string, streamID int, fetch credentialSource) (string, string, []string, error) {
+	cacheID := getCacheID(streamID)
 	cache.mutex.RLock()
 	if cache.creds.Link == link && time.Now().Before(cache.creds.ExpiresAt) && len(cache.creds.ServerAddrs) > 0 {
 		expires := time.Until(cache.creds.ExpiresAt)
@@ -252,19 +262,32 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 		return cache.creds.Username, cache.creds.Password, cloneStringSlice(cache.creds.ServerAddrs), nil
 	}
 
-	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)
+	if err := ctx.Err(); err != nil {
+		return "", "", nil, err
+	}
+	fresh, err := fetch(ctx, link, streamID)
 	if err != nil {
 		return "", "", nil, err
 	}
+	if !time.Now().Before(fresh.ExpiresAt) || len(fresh.ServerAddrs) == 0 || fresh.Username == "" || fresh.Password == "" {
+		return "", "", nil, fmt.Errorf("TURN source returned expired or incomplete credentials")
+	}
+	fresh.Link = link
+	cache.creds = fresh
+	return fresh.Username, fresh.Password, cloneStringSlice(fresh.ServerAddrs), nil
+}
 
-	cache.creds = TurnCredentials{
+func fetchCachedVKCredentials(ctx context.Context, link string, streamID int) (TurnCredentials, error) {
+	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)
+	if err != nil {
+		return TurnCredentials{}, err
+	}
+	return TurnCredentials{
 		Username:    user,
 		Password:    pass,
 		ServerAddrs: addrs,
 		ExpiresAt:   time.Now().Add(credentialLifetime - cacheSafetyMargin),
-		Link:        link,
-	}
-	return user, pass, cloneStringSlice(addrs), nil
+	}, nil
 }
 
 // ─── Serialized (throttled) fetcher ───
@@ -788,15 +811,6 @@ func goDNSServersForPreset(preset string) []string {
 	}
 }
 
-func isLoopbackDNSAddress(address string) bool {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		host = address
-	}
-	host = strings.Trim(host, "[]")
-	return host == "127.0.0.1" || host == "::1" || host == "localhost" || host == "0.0.0.0"
-}
-
 func goDNSServersForArg(arg string) []string {
 	arg = strings.TrimSpace(arg)
 	if strings.HasPrefix(arg, "custom:") {
@@ -841,73 +855,5 @@ func goDNSLabel(arg string) string {
 		return "Яндекс DoH"
 	default:
 		return "Яндекс DNS"
-	}
-}
-
-func formatGoDNSServers(servers []string) string {
-	parts := make([]string, 0, len(servers))
-	for _, s := range servers {
-		host, port, err := net.SplitHostPort(s)
-		if err != nil {
-			parts = append(parts, s)
-			continue
-		}
-		if port == "53" {
-			parts = append(parts, host)
-		} else {
-			parts = append(parts, s)
-		}
-	}
-	return strings.Join(parts, ", ")
-}
-
-func setupGlobalResolver(arg string) {
-	arg = strings.TrimSpace(arg)
-	if goDNSIsDoH(arg) {
-		setupDoHResolver(arg, goDoHEndpointsForArg(arg))
-		return
-	}
-
-	dialer := &net.Dialer{
-		Timeout:   3 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	servers := goDNSServersForArg(arg)
-	log.Printf(
-		"[КЛИЕНТ] DNS для VK: %s (%s) — UDP/TCP :53",
-		goDNSLabel(arg),
-		formatGoDNSServers(servers),
-	)
-
-	net.DefaultResolver = &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			var lastErr error
-			for _, dns := range servers {
-				conn, err := dialer.DialContext(ctx, "udp", dns)
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-				conn, err = dialer.DialContext(ctx, "tcp", dns)
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-
-			address = strings.TrimSpace(address)
-			if address != "" && !isLoopbackDNSAddress(address) {
-				conn, err := dialer.DialContext(ctx, network, address)
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-			if lastErr == nil {
-				lastErr = fmt.Errorf("no DNS servers available for %q", arg)
-			}
-			return nil, lastErr
-		},
 	}
 }

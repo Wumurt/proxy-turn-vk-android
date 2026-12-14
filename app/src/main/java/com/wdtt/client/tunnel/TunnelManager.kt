@@ -374,6 +374,7 @@ object TunnelManager {
                         activeProfileId = ""
                     }
                 }
+                val teamsMode = params.vkAuthMode == SettingsStore.VK_TEAMS
                 val targetHash = if (activeHashIndex == 0) params.vkHashes else params.secondaryVkHash
                 
                 // Robust hash parsing: split by comma, newline, or whitespace
@@ -383,7 +384,7 @@ object TunnelManager {
                     .filter { it.isNotEmpty() }
                     .take(SettingsStore.MAX_VK_HASHES)
 
-                if (hashList.isEmpty()) {
+                if (!teamsMode && hashList.isEmpty()) {
                     updateLog("hash_error", "Ошибка: Хеш не указан", 99, true)
                     abortStart(isSwitching, "Хеш не указан")
                     return@launch
@@ -405,16 +406,13 @@ object TunnelManager {
                 }
 
                 val hashCount = hashList.size.coerceIn(1, SettingsStore.MAX_VK_HASHES)
-                val accountMode = !params.vkAuthMode.equals("anonymous", ignoreCase = true)
-                val maxWorkers = if (accountMode) {
-                    SettingsStore.VK_ACCOUNT_MAX_WORKERS
-                } else {
-                    SettingsStore.maxAnonymousWorkers(hashCount)
-                }
+                val accountMode = params.vkAuthMode == "account"
+                val maxWorkers = SettingsStore.maxWorkersForVkMode(params.vkAuthMode, hashCount)
                 val totalWorkers = params.workersPerHash.coerceIn(1, maxWorkers)
                 
                 val hashMode = if (activeHashIndex == 0) "Основной" else "Запасной"
-                updateLog("config_info", "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers", 1)
+                val sourceLabel = if (teamsMode) "VK Teams" else "[$hashMode] Хешей=$hashCount"
+                updateLog("config_info", "$sourceLabel, потоков=$totalWorkers", 1)
 
 
                 // CRITICAL FIX: Use nativeLibraryDir with extractNativeLibs="true"
@@ -435,7 +433,6 @@ object TunnelManager {
                 val cmd = mutableListOf(
                     binaryPath,
                     "-peer", params.peer,
-                    "-vk", hashList.joinToString(","),
                     "-n", totalWorkers.toString(),
                     "-listen", "127.0.0.1:${params.port}"
                 )
@@ -451,8 +448,12 @@ object TunnelManager {
                 cmd.add("-captcha-mode")
                 cmd.add(params.captchaMode)
 
-                cmd.add("-vk-auth")
-                cmd.add(if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) "anonymous" else "account")
+                cmd += listOf("-vk-auth", params.vkAuthMode)
+                if (teamsMode) {
+                    cmd += listOf("-teams-cache", SettingsStore(appContext).teamsCacheFile().absolutePath)
+                } else {
+                    cmd += listOf("-vk", hashList.joinToString(","))
+                }
 
                 if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
                     cmd.add("-vk-anon-path")
@@ -462,6 +463,9 @@ object TunnelManager {
 
                 cmd.add("-go-dns")
                 cmd.add(params.goDnsArg)
+                NetworkDns.current(appContext).takeIf { it.isNotEmpty() }?.let {
+                    cmd += listOf("-dns-fallback", it.joinToString(","))
+                }
 
                 cmd.add("-obfs")
                 cmd.add(SettingsStore.normalizeObfsMode(params.obfsMode))
@@ -519,42 +523,7 @@ object TunnelManager {
                 }
 
                 setConnectionPipelineCurrent(ConnectionStep.DNS)
-                var dnsProbe = GoDnsProbe.check(params.goDnsArg)
-                if (isSwitching && !dnsProbe.reachable) {
-                    for (attempt in 2..4) {
-                        updateLog(
-                            "go_dns_reconnect_wait",
-                            "[СЕТЬ] DNS ещё не готов после смены сети. Повторяем проверку ($attempt/4)...",
-                            50,
-                            false,
-                        )
-                        delay(2_000)
-                        dnsProbe = GoDnsProbe.check(params.goDnsArg)
-                        if (dnsProbe.reachable) break
-                    }
-                }
-                if (!dnsProbe.reachable) {
-                    updateLog(
-                        "go_dns_precheck_fail",
-                        "[СЕТЬ] DNS недоступен: ${dnsProbe.statusText}",
-                        50,
-                        true
-                    )
-                    failConnectionPipeline(ConnectionStep.DNS)
-                    updateLog(
-                        "go_dns_tip",
-                        "[СЕТЬ] Смените DNS в ⚙️ → Сеть (Яндекс / Cloudflare / Google / DoH / Свой)",
-                        50,
-                        true
-                    )
-                    abortStart(isSwitching, "DNS недоступен")
-                    return@launch
-                } else {
-                    updateLog("go_dns_precheck_ok", "[СЕТЬ] DNS доступен: ${dnsProbe.statusText}", 1, false)
-                    advanceConnectionPipeline(ConnectionStep.DNS, ConnectionStep.VK)
-                }
-
-                if (!params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
+                if (accountMode) {
                     try {
                         stats.value = "VK: вход в звонок…"
                         updateLog("vk_auth_start", "[VK Auth] Вход в звонок…", 5, false)
@@ -565,6 +534,7 @@ object TunnelManager {
                         cmd.add(credsFile.absolutePath)
                         stats.value = "Запуск туннеля…"
                         updateLog("vk_auth_ok", "[VK Auth] TURN OK (${credsByHash.size})", 5, false)
+                        markConnectionPipelineCompleted(ConnectionStep.DNS)
                         advanceConnectionPipeline(ConnectionStep.VK, ConnectionStep.WRAP)
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
@@ -830,7 +800,8 @@ object TunnelManager {
                                     return@forEachLine
                                 }
                             }
-                            lineTrim.contains("9000") || lineTrim.contains("Call not found", true) -> {
+                            currentParams?.vkAuthMode != SettingsStore.VK_TEAMS &&
+                                (lineTrim.contains("9000") || lineTrim.contains("Call not found", true)) -> {
                                 currentHashErrorCount++
                                 // Нужно больше попыток, так как 1 воркер может спамить
                                 if (currentHashErrorCount >= 10) {
@@ -960,6 +931,7 @@ object TunnelManager {
                             updateLog("creds_lifetime", lineTrim, 2, false)
                         lineTrim.contains("Креды OK") || lineTrim.contains("Первые креды") -> {
                             updateLog("creds_ok", "[ВК] Учетные данные проверены ✓", 2, false)
+                            markConnectionPipelineCompleted(ConnectionStep.DNS)
                             advanceConnectionPipeline(ConnectionStep.VK, ConnectionStep.WRAP)
                         }
                         lineTrim.contains("Решаю VK Smart Captcha") -> {
@@ -974,8 +946,11 @@ object TunnelManager {
                             updateLog("captcha_failed", "[КАПЧА] Ошибка решения капчи", 5, true)
                             failConnectionPipeline(ConnectionStep.CAPTCHA)
                         }
-                        lineTrim.contains("DNS для VK:") -> {
-                            // Не дублируем выбор DNS в ленте — достаточно precheck OK/fail.
+                        lineTrim.contains("DNS для VK:") || lineTrim.contains("[DNS]") -> {
+                            updateLog("go_dns", lineTrim, 1, false)
+                            if (connectionPipeline.value.current == ConnectionStep.DNS) {
+                                setConnectionPipelineCurrent(ConnectionStep.VK)
+                            }
                         }
                         lineTrim.contains("[WRAP]") -> {
                             val text = lineTrim.substringAfter("[WRAP]").trim()
@@ -1031,7 +1006,8 @@ object TunnelManager {
                             val goHint = pipeParts.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
                             // Формируем уникальный ключ ошибки на основе её типа (группируем по типу ошибки)
                             val errorKey = when {
-                                mainLine.contains("lookup login.vk.ru", true) -> "err_vk_dns"
+                                mainLine.contains("lookup login.vk.ru", true) ||
+                                    (currentParams?.vkAuthMode == SettingsStore.VK_TEAMS && mainLine.contains("lookup ", true)) -> "err_vk_dns"
                                 mainLine.contains("connection refused", true) -> "err_conn_refused"
                                 mainLine.contains("timeout", true) || mainLine.contains("context canceled", true) -> "err_timeout"
                                 mainLine.contains("кредов", true) -> "err_creds"
@@ -1042,7 +1018,7 @@ object TunnelManager {
                             }
                             val errorMessage = when (errorKey) {
                                 "err_vk_dns" ->
-                                    "[СЕТЬ] DNS до VK недоступен: login.vk.ru — смените DNS в ⚙️ → Сеть"
+                                    "[СЕТЬ] Не удалось разрешить адрес. Проверьте DNS в настройках сети."
                                 "err_dtls", "err_worker" -> shortenWorkerError(mainLine)
                                 else -> mainLine
                             }
@@ -1890,7 +1866,7 @@ object TunnelManager {
     }
 
     private fun isAccountVkAuthActive(): Boolean =
-        currentParams?.vkAuthMode?.equals("anonymous", ignoreCase = true) == false
+        currentParams?.vkAuthMode == "account"
 
     private fun pipelineTimeoutFor(step: ConnectionStep): Long = when (step) {
         ConnectionStep.VK -> PIPELINE_VK_STEP_TIMEOUT_MS
@@ -2312,7 +2288,7 @@ data class TunnelParams(
     val protocol: String = "udp",
     val captchaMode: String = "auto", // "auto", "wv" или "rjs"
     val captchaSolveMethod: String = "auto", // "manual" или "auto"
-    val vkAuthMode: String = "anonymous", // "account" или "anonymous"
+    val vkAuthMode: String = SettingsStore.VK_TEAMS,
     val vkAnonPath: String = "vkcalls", // "vkcalls" или "legacy" (только anonymous)
     val goDnsArg: String = "yandex", // yandex/cloudflare/google, doh-*, custom:IP, doh:URL
     val obfsMode: String = "audio", // "audio" or "video"

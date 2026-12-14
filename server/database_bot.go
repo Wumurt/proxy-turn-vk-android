@@ -1083,7 +1083,7 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 				} else if data == "ports_def" {
 					tempPorts = "56000,56001,9000"
 					waitingForHash = true
-					sendTelegram(token, adminID, "🔑 Укажите VK хеш (или несколько через запятую):", nil)
+					sendTelegram(token, adminID, "🔑 Укажите VK хеши через запятую или отправьте `-` для VK Teams:", nil)
 
 				} else if data == "ports_custom" {
 					waitingForPorts = true
@@ -1287,18 +1287,14 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 				waitingForPorts = false
 				tempPorts = fmt.Sprintf("%s,%s,%s", p1, p2, p3)
 				waitingForHash = true
-				sendTelegram(token, adminID, "🔑 Укажите VK хеш (или несколько через запятую):", nil)
+				sendTelegram(token, adminID, "🔑 Укажите VK хеши через запятую или отправьте `-` для VK Teams:", nil)
 				continue
 			}
 
 			if waitingForHash {
-				hash := strings.ReplaceAll(cmd, " ", "")
-				if strings.Contains(hash, "http") || strings.Contains(hash, "/") {
-					sendTelegram(token, adminID, "❌ Пожалуйста, отправьте только хеш (или несколько хешей через запятую). Ссылки не поддерживаются.", nil)
-					continue
-				}
-				if hash == "" {
-					sendTelegram(token, adminID, "❌ Хеш не должен быть пустым.", nil)
+				hash, err := parseVkHashInput(cmd)
+				if err != nil {
+					sendTelegram(token, adminID, "❌ Отправьте хеши через запятую или `-` для VK Teams.", nil)
 					continue
 				}
 				waitingForHash = false
@@ -1306,10 +1302,12 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 				if targetPassword == "main" {
 					targetPassword = ""
 					srvIP := getPublicIP()
-					link := legacyWdttLink(srvIP, tempPorts, db.MainPassword, hash)
 					qwdttLink := qwdttConfigLink(fmt.Sprintf("qWDTT - Main (%s)", srvIP), srvIP, hash, db.MainPassword)
 
-					msgText := fmt.Sprintf("🔗 *Ссылка для главного пароля:*\n`%s`\n\n🔗 *Быстрая ссылка qWDTT:* `%s`", link, qwdttLink)
+					msgText := fmt.Sprintf("🔗 *Быстрая ссылка qWDTT для главного пароля:* `%s`", qwdttLink)
+					if hash != "" {
+						msgText += fmt.Sprintf("\n\n🔗 *Legacy ссылка:* `%s`", legacyWdttLink(srvIP, tempPorts, db.MainPassword, hash))
+					}
 					sendTelegram(token, adminID, msgText, nil)
 
 					configJSON := fmt.Sprintf(`{
@@ -1348,10 +1346,12 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 
 				expDate := time.Unix(expiresAt, 0).Format("02.01.2006")
 				srvIP := getPublicIP()
-				link := legacyWdttLink(srvIP, tempPorts, newPass, hash)
 				qwdttLink := qwdttConfigLink(newLabel, srvIP, hash, newPass)
 
-				msgText := fmt.Sprintf("👤 Имя: *%s*\n🔑 Новый пароль:\n`%s`\n\n⏰ Действует %d дн. (до %s)\n📱 Лимит: %d устройств\nОжидает первого подключения\n\n🔗 *Быстрая ссылка qWDTT:* `%s`\n\n🔗 *Legacy ссылка:* `%s`", newLabel, newPass, tempDays, expDate, tempMaxDevs, qwdttLink, link)
+				msgText := fmt.Sprintf("👤 Имя: *%s*\n🔑 Новый пароль:\n`%s`\n\n⏰ Действует %d дн. (до %s)\n📱 Лимит: %d устройств\nОжидает первого подключения\n\n🔗 *Быстрая ссылка qWDTT:* `%s`", newLabel, newPass, tempDays, expDate, tempMaxDevs, qwdttLink)
+				if hash != "" {
+					msgText += fmt.Sprintf("\n\n🔗 *Legacy ссылка:* `%s`", legacyWdttLink(srvIP, tempPorts, newPass, hash))
+				}
 				sendTelegram(token, adminID, msgText, nil)
 
 				configJSON := fmt.Sprintf(`{
