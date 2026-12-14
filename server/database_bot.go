@@ -13,7 +13,6 @@ import (
 	"log"
 	"mime/multipart"
 	"net/http"
-	neturl "net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -115,6 +114,30 @@ func authorizeDeviceOwnerLocked(deviceID, password string, isMain bool, entry *P
 	}
 	dev.OwnerID = requestedOwnerID
 	return true
+}
+
+// expiredOwnerMayReleaseDeviceLocked applies only to a consistent, expired
+// generated key. A live or ambiguous owner still blocks another key.
+func expiredOwnerMayReleaseDeviceLocked(deviceID string) bool {
+	ownerID, consistent := deviceOwnerIDLocked(deviceID)
+	if !consistent || ownerID == "" || ownerID == wrapKeyID(db.MainPassword) {
+		return false
+	}
+	for password, entry := range db.Passwords {
+		if wrapKeyID(password) == ownerID && passwordEntryHasDevice(entry, deviceID) {
+			return isPasswordExpired(entry)
+		}
+	}
+	return false
+}
+
+func releaseExpiredBindingLocked(deviceID string, replacement *PasswordEntry, wgDev *device.Device) {
+	if replacement != nil && !replacement.IsDeactivated && !isPasswordExpired(replacement) &&
+		replacement.wouldBindDevice(deviceID) && expiredOwnerMayReleaseDeviceLocked(deviceID) {
+		if cleanupExpiredPasswordsLocked(wgDev) > 0 {
+			saveDB()
+		}
+	}
 }
 
 func setDeviceOwner(dev *ClientDevice, password string) {
@@ -465,14 +488,6 @@ func createPasswordLocked(days, maxDevices int, ports, vkHash, label string) (st
 	}
 	db.Passwords[newPass] = entry
 	return newPass, entry, nil
-}
-
-// qwdttConfigLink — ссылка импорта профиля в qWDTT. Пустой hashes клиент
-// понимает как «брать хеши из своих настроек» (useGlobalHashes), поэтому
-// ключ с заглушкой вместо хеша импортируется и работает как есть.
-func qwdttConfigLink(name, peer, hashes, pass string) string {
-	return fmt.Sprintf("qwdtt://config?name=%s&peer=%s&hashes=%s&workers=9&port=9000&pass=%s",
-		neturl.QueryEscape(name), neturl.QueryEscape(peer), neturl.QueryEscape(hashes), neturl.QueryEscape(pass))
 }
 
 // legacyWdttLink — ссылка формата оригинального WDTT. Испорченная строка
@@ -1095,18 +1110,11 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 					entry, exists := db.Passwords[pass]
 					if exists && entry != nil {
 						srvIP := getPublicIP()
-						configJSON := fmt.Sprintf(`{
-  "name": "qWDTT - %s",
-  "peer": "%s",
-  "vkHashes": "%s",
-  "workersPerHash": 9,
-  "listenPort": 9000,
-  "password": "%s"
-}`, srvIP, srvIP, entry.VkHash, pass)
+						configJSON := buildQwdttConf(fmt.Sprintf("qWDTT - %s", srvIP), srvIP, entry.VkHash, pass)
 						dbMutex.Unlock()
 
 						fileName := fmt.Sprintf("qwdtt_%s.conf", pass)
-						sendTelegramFile(token, adminID, fileName, []byte(configJSON))
+						sendTelegramFile(token, adminID, fileName, configJSON)
 					} else {
 						dbMutex.Unlock()
 						sendTelegram(token, adminID, "❌ Пароль не найден", nil)
@@ -1310,16 +1318,9 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 					}
 					sendTelegram(token, adminID, msgText, nil)
 
-					configJSON := fmt.Sprintf(`{
-  "name": "qWDTT - Main (%s)",
-  "peer": "%s",
-  "vkHashes": "%s",
-  "workersPerHash": 9,
-  "listenPort": 9000,
-  "password": "%s"
-}`, srvIP, srvIP, hash, db.MainPassword)
+					configJSON := buildQwdttConf(fmt.Sprintf("qWDTT - Main (%s)", srvIP), srvIP, hash, db.MainPassword)
 					fileName := fmt.Sprintf("qwdtt_main_%s.conf", srvIP)
-					sendTelegramFile(token, adminID, fileName, []byte(configJSON))
+					sendTelegramFile(token, adminID, fileName, configJSON)
 					continue
 				}
 
@@ -1354,21 +1355,17 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 				}
 				sendTelegram(token, adminID, msgText, nil)
 
-				configJSON := fmt.Sprintf(`{
-  "name": "%s",
-  "peer": "%s",
-  "vkHashes": "%s",
-  "workersPerHash": 9,
-  "listenPort": 9000,
-  "password": "%s"
-}`, newLabel, srvIP, hash, newPass)
+				configJSON := buildQwdttConf(newLabel, srvIP, hash, newPass)
 				fileName := fmt.Sprintf("qwdtt_%s.conf", newPass)
-				sendTelegramFile(token, adminID, fileName, []byte(configJSON))
+				sendTelegramFile(token, adminID, fileName, configJSON)
 				continue
 			}
 
 			if cmd == "/start" || cmd == "/help" {
-				sendTelegram(token, adminID, "🤖 *qWDTT VPN Manager*\n\n/new — Создать пароль\n/list — Список паролей\n/templates — Шаблоны ключей\n`/batch <шаблон> <количество>` — Создать ключи по шаблону", nil)
+				sendTelegram(token, adminID, "🤖 *qWDTT VPN Manager*\n\n/new - Создать пароль\n/list - Список паролей\n/diag - Диагностика подключений\n/templates - Шаблоны ключей\n`/batch <шаблон> <количество>` - Создать ключи по шаблону", nil)
+
+			} else if cmd == "/diag" {
+				sendTelegram(token, adminID, serverDiag.Report(), nil)
 
 			} else if cmd == "/templates" {
 				sendTemplateList(token, adminID)

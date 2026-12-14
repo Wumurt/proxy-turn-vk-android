@@ -164,10 +164,14 @@ func (c *StreamCredentialsCache) invalidate(streamID int) {
 	}
 	c.mutex.Unlock()
 
+	if getVkAuthMode() == vkAuthModeTeams {
+		dropTeamsStored(getCacheID(streamID))
+	}
+
 	c.errorCount.Store(0)
 	c.lastErrorTime.Store(0)
 
-	log.Printf("[STREAM %d] [VK Auth] Credentials cache invalidated", streamID)
+	log.Printf("[STREAM %d] [VK Auth] Кэш кредов сброшен", streamID)
 }
 
 func cloneStringSlice(in []string) []string {
@@ -201,10 +205,10 @@ func handleAuthError(streamID int) bool {
 	count := cache.errorCount.Add(1)
 	cache.lastErrorTime.Store(now)
 
-	log.Printf("[STREAM %d] Auth error (cache=%d, count=%d/%d)", streamID, cacheID, count, maxCacheErrors)
+	log.Printf("[STREAM %d] [VK Auth] Ошибка авторизации TURN (кэш %d, %d/%d)", streamID, cacheID, count, maxCacheErrors)
 
 	if count >= maxCacheErrors {
-		log.Printf("[VK Auth] Multiple auth errors detected (%d), invalidating cache %d", count, cacheID)
+		log.Printf("[VK Auth] Ошибок авторизации подряд: %d, сбрасываю кэш %d", count, cacheID)
 		cache.invalidate(streamID)
 		return true
 	}
@@ -249,7 +253,7 @@ func (cache *StreamCredentialsCache) getOrRefresh(ctx context.Context, link stri
 		addr := cache.creds.ServerAddrs[streamID%len(cache.creds.ServerAddrs)]
 		addrs := cloneStringSlice(cache.creds.ServerAddrs)
 		cache.mutex.RUnlock()
-		log.Printf("[STREAM %d] [VK Auth] Using cached credentials (cache=%d, expires in %v, selected=%s, urls=%d)", streamID, cacheID, expires.Truncate(time.Second), addr, len(addrs))
+		log.Printf("[STREAM %d] [VK Auth] Креды из кэша %d: TURN %s (всего %d), живут ещё %v", streamID, cacheID, addr, len(addrs), expires.Truncate(time.Second))
 		return u, p, addrs, nil
 	}
 	cache.mutex.RUnlock()
@@ -280,8 +284,12 @@ func (cache *StreamCredentialsCache) getOrRefresh(ctx context.Context, link stri
 func fetchCachedVKCredentials(ctx context.Context, link string, streamID int) (TurnCredentials, error) {
 	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)
 	if err != nil {
+		if getVkAuthMode() != "account" && isVkAnonDisabledError(err) {
+			announceVkAnonDisabled()
+		}
 		return TurnCredentials{}, err
 	}
+
 	return TurnCredentials{
 		Username:    user,
 		Password:    pass,
@@ -301,13 +309,16 @@ func fetchVkCredsSerialized(ctx context.Context, link string, streamID int) (str
 	vkRequestMu.Lock()
 	defer vkRequestMu.Unlock()
 
-	// Throttle: 3-6 seconds between requests
-	minInterval := 3*time.Second + time.Duration(rand.Intn(3000))*time.Millisecond
+	// Запросы кредов к VK идут строго по одному (мьютекс выше) с короткой
+	// паузой между ними. Раньше пауза была 3-6 с, и каждая следующая группа
+	// из 9 потоков ждала её целиком - на 18-36 потоках это главная задержка
+	// набора. csqtt держит 0,1 с при тех же VK-лимитах; берём с запасом.
+	minInterval := 600*time.Millisecond + time.Duration(rand.Intn(400))*time.Millisecond
 	elapsed := time.Since(globalLastVkFetchTime)
 
 	if !globalLastVkFetchTime.IsZero() && elapsed < minInterval {
 		wait := minInterval - elapsed
-		log.Printf("[STREAM %d] [VK Auth] Throttling: waiting %v to prevent rate limit...", streamID, wait.Truncate(time.Millisecond))
+		log.Printf("[STREAM %d] [VK Auth] Пауза %v, чтобы VK не включил rate limit", streamID, wait.Truncate(time.Millisecond))
 		select {
 		case <-ctx.Done():
 			return "", "", nil, ctx.Err()
@@ -335,17 +346,22 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (string, strin
 
 	if getVkAnonPath() == "vkcalls" {
 		if user, pass, addrs, err := getVKCredsViaVKCallsPath(ctx, link, streamID); err == nil {
-			log.Printf("[STREAM %d] [VK Auth] Success via VK Calls path", streamID)
+			log.Printf("[STREAM %d] [VK Auth] Вход через VK Calls выполнен", streamID)
 			return user, pass, addrs, nil
 		} else {
 			if callErr, ok := asCallUnavailableError(err); ok {
-				log.Printf("[STREAM %d] [VK Auth] VK Calls path returned non-retryable call error: %v", streamID, callErr)
+				log.Printf("[STREAM %d] [VK Auth] VK Calls: ошибка звонка, повтор бесполезен: %v", streamID, callErr)
 				return "", "", nil, callErr
 			}
-			log.Printf("[STREAM %d] [VK Auth] VK Calls path failed (%s), falling back to legacy", streamID, describeVKCallsFailure(err))
+			if isVkAnonDisabledError(err) {
+				// Legacy ответит тем же 9005 - не тратим лишний запрос.
+				log.Printf("[STREAM %d] [VK Auth] VK Calls: анонимный вход отключён (%s)", streamID, describeVKCallsFailure(err))
+				return "", "", nil, err
+			}
+			log.Printf("[STREAM %d] [VK Auth] VK Calls не сработал (%s), пробую старый способ", streamID, describeVKCallsFailure(err))
 		}
 	} else {
-		log.Printf("[STREAM %d] [VK Auth] Legacy path selected, skipping VK Calls", streamID)
+		log.Printf("[STREAM %d] [VK Auth] В настройках выбран старый способ, VK Calls пропускаю", streamID)
 	}
 
 	var lastErr error
@@ -353,17 +369,17 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (string, strin
 
 	for attempt := 0; attempt < vkCredentialAttemptLimit; attempt++ {
 		creds := vkCredentialsList[attempt%len(vkCredentialsList)]
-		log.Printf("[STREAM %d] [VK Auth] Trying credentials: client_id=%s (attempt %d/%d)", streamID, creds.ClientID, attempt+1, vkCredentialAttemptLimit)
+		log.Printf("[STREAM %d] [VK Auth] Вход с client_id=%s (попытка %d/%d)", streamID, creds.ClientID, attempt+1, vkCredentialAttemptLimit)
 
 		user, pass, addrs, err := getTokenChain(ctx, link, streamID, creds, jar)
 
 		if err == nil {
-			log.Printf("[STREAM %d] [VK Auth] Success with client_id=%s", streamID, creds.ClientID)
+			log.Printf("[STREAM %d] [VK Auth] Вход с client_id=%s прошёл", streamID, creds.ClientID)
 			return user, pass, addrs, nil
 		}
 
 		lastErr = err
-		log.Printf("[STREAM %d] [VK Auth] Failed with client_id=%s: %v", streamID, creds.ClientID, err)
+		log.Printf("[STREAM %d] [VK Auth] Ошибка входа с client_id=%s: %v", streamID, creds.ClientID, err)
 
 		if callErr, ok := asCallUnavailableError(err); ok {
 			return "", "", nil, callErr
@@ -374,12 +390,12 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (string, strin
 		}
 
 		if strings.Contains(err.Error(), "error_code:29") || strings.Contains(err.Error(), "error_code: 29") || strings.Contains(err.Error(), "Rate limit") {
-			log.Printf("[STREAM %d] [VK Auth] Rate limit detected, trying next credentials...", streamID)
+			log.Printf("[STREAM %d] [VK Auth] VK включил rate limit, пробую другой client_id", streamID)
 		}
 
 		if attempt%len(vkCredentialsList) == len(vkCredentialsList)-1 && attempt+1 < vkCredentialAttemptLimit {
 			wait := time.Duration(900+rand.Intn(900)) * time.Millisecond
-			log.Printf("[STREAM %d] [VK Auth] Both VK credentials failed, retrying stable pair after %v...", streamID, wait)
+			log.Printf("[STREAM %d] [VK Auth] Оба client_id не подошли, повтор через %v", streamID, wait)
 			select {
 			case <-ctx.Done():
 				return "", "", nil, ctx.Err()
@@ -397,7 +413,7 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 	profile := getRandomProfile()
 	if saved, err := LoadProfileFromDisk(); err == nil && saved != nil && strings.TrimSpace(saved.UserAgent) != "" {
 		profile = saved.Profile
-		log.Printf("[STREAM %d] [VK Auth] Используем профиль устройства из vk_profile.json", streamID)
+		log.Printf("[STREAM %d] [VK Auth] Профиль устройства из vk_profile.json", streamID)
 	}
 
 	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(),
@@ -412,7 +428,7 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 	name := generateName()
 	escapedName := neturl.QueryEscape(name)
 
-	log.Printf("[STREAM %d] [VK Auth] Identity - Name: %s | UA: %s", streamID, name, profile.UserAgent)
+	log.Printf("[STREAM %d] [VK Auth] Имя: %s, UA: %s", streamID, name, profile.UserAgent)
 
 	doRequest := func(data string, url string) (resp map[string]interface{}, err error) {
 		parsedURL, err := neturl.Parse(url)
@@ -443,7 +459,7 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 		}
 		defer func() {
 			if closeErr := httpResp.Body.Close(); closeErr != nil {
-				log.Printf("close response body: %s", closeErr)
+				log.Printf("[VK Auth] Ошибка закрытия ответа: %v", closeErr)
 			}
 		}()
 
@@ -480,9 +496,9 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 	data = fmt.Sprintf("vk_join_link=https://vk.com/call/join/%s&fields=photo_200&access_token=%s", link, token1)
 	resp, err = doRequest(data, "https://api.vk.ru/method/calls.getCallPreview?v=5.275&client_id="+creds.ClientID)
 	if err != nil {
-		log.Printf("[STREAM %d] [VK Auth] Warning: getCallPreview failed: %v", streamID, err)
+		log.Printf("[STREAM %d] [VK Auth] getCallPreview не ответил: %v", streamID, err)
 	} else if callErr := fatalCallError(resp); callErr != nil {
-		log.Printf("[STREAM %d] [VK Auth] getCallPreview returned non-retryable call error: %v", streamID, callErr)
+		log.Printf("[STREAM %d] [VK Auth] getCallPreview: ошибка звонка, повтор бесполезен: %v", streamID, callErr)
 		return "", "", nil, callErr
 	}
 
@@ -505,14 +521,14 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 
 		if errObj, hasErr := resp["error"].(map[string]interface{}); hasErr {
 			if callErr := fatalCallError(resp); callErr != nil {
-				log.Printf("[STREAM %d] [VK Auth] getAnonymousToken returned non-retryable call error: %v", streamID, callErr)
+				log.Printf("[STREAM %d] [VK Auth] getAnonymousToken: ошибка звонка, повтор бесполезен: %v", streamID, callErr)
 				return "", "", nil, callErr
 			}
 
 			captchaErr := parseVkCaptchaError(errObj)
 			if captchaErr != nil && captchaErr.RedirectURI != "" && captchaErr.SessionToken != "" {
 				if attempt >= 3 {
-					log.Printf("[STREAM %d] [Captcha] Max attempts reached", streamID)
+					log.Printf("[STREAM %d] [КАПЧА] Попытки кончились", streamID)
 					globalCaptchaLockout.Store(time.Now().Add(60 * time.Second).Unix())
 					return "", "", nil, fmt.Errorf("CAPTCHA_WAIT_REQUIRED")
 				}
@@ -520,13 +536,13 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 				successToken, solveErr := solveCaptchaBySelectedMode(ctx, streamID, attempt+1, captchaErr, client, profile, savedProfile)
 				if solveErr != nil {
 					if errors.Is(solveErr, errCaptchaSessionExpired) {
-						log.Printf("[STREAM %d] [КАПЧА] сессия исчерпана — запрос новой капчи у VK", streamID)
+						log.Printf("[STREAM %d] [КАПЧА] Сессия капчи кончилась, запрашиваю новую у VK", streamID)
 						savedProfile, _ = LoadProfileFromDisk()
 						data = originalData
 						vkDelayRandom(800, 1500)
 						continue
 					}
-					log.Printf("[STREAM %d] [Captcha] Solve failed: %v", streamID, solveErr)
+					log.Printf("[STREAM %d] [КАПЧА] Ошибка решения: %v", streamID, solveErr)
 					globalCaptchaLockout.Store(time.Now().Add(60 * time.Second).Unix())
 					return "", "", nil, fmt.Errorf("CAPTCHA_WAIT_REQUIRED")
 				}
@@ -594,7 +610,7 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 		return "", "", nil, fmt.Errorf("missing or empty urls in turn_server")
 	}
 
-	log.Printf("[STREAM %d] [VK Auth] TURN urls (%d total):", streamID, len(urlsRaw))
+	log.Printf("[STREAM %d] [VK Auth] TURN-адресов: %d", streamID, len(urlsRaw))
 	for i, u := range urlsRaw {
 		log.Printf("[STREAM %d] [VK Auth]   [%d] %v", streamID, i, u)
 	}
@@ -619,7 +635,7 @@ func markCaptchaSessionExpired(streamID int) error {
 	if _, err := rotateCaptchaBrowserFP(); err != nil {
 		log.Printf("[STREAM %d] [КАПЧА] не удалось обновить browser_fp: %v", streamID, err)
 	} else {
-		log.Printf("[STREAM %d] [КАПЧА] browser_fp обновлён после исчерпания сессии", streamID)
+		log.Printf("[STREAM %d] [КАПЧА] browser_fp обновлён", streamID)
 	}
 	return errCaptchaSessionExpired
 }
@@ -636,15 +652,15 @@ func solveCaptchaBySelectedMode(
 	if fresh, err := rotateCaptchaProfile(); err == nil {
 		savedProfile = fresh
 	} else {
-		log.Printf("[STREAM %d] [КАПЧА] profile rotate failed: %v", streamID, err)
+		log.Printf("[STREAM %d] [КАПЧА] Ошибка смены профиля: %v", streamID, err)
 	}
 
 	switch getCaptchaMode() {
 	case "wv":
-		log.Printf("[STREAM %d] [КАПЧА] WBV: режим из настроек Android (attempt %d)", streamID, attempt)
+		log.Printf("[STREAM %d] [КАПЧА] WBV: выбран в настройках (попытка %d)", streamID, attempt)
 		return requestWebViewCaptcha(streamID, captchaErr, "selected", captchaSelectedWebViewTimeout)
 	case "rjs":
-		log.Printf("[STREAM %d] [КАПЧА] RJS: Go v2 выбран в настройках (attempt %d)", streamID, attempt)
+		log.Printf("[STREAM %d] [КАПЧА] RJS: Go v2 выбран в настройках (попытка %d)", streamID, attempt)
 		token, solveErr := solveVkCaptchaV2Attempts(ctx, captchaErr, client, profile, savedProfile, 2)
 		if solveErr == nil {
 			return token, nil
@@ -653,18 +669,18 @@ func solveCaptchaBySelectedMode(
 			return "", solveErr
 		}
 		if isCaptchaSessionDead(solveErr) {
-			log.Printf("[STREAM %d] [КАПЧА] RJS: сессия капчи мёртва, запрашиваем новую у VK", streamID)
+			log.Printf("[STREAM %d] [КАПЧА] RJS: сессия капчи истекла, запрашиваю новую у VK", streamID)
 			return "", markCaptchaSessionExpired(streamID)
 		}
 		if isCaptchaSessionExhausted(solveErr) {
-			log.Printf("[STREAM %d] [КАПЧА] RJS: rate limit, fallback на WBV Auto", streamID)
+			log.Printf("[STREAM %d] [КАПЧА] RJS: rate limit, переключаюсь на WBV Auto", streamID)
 			return requestWebViewCaptcha(streamID, captchaErr, "auto", captchaAutoWebViewTimeout)
 		}
-		log.Printf("[STREAM %d] [КАПЧА] RJS: ошибка, fallback на WBV Auto: %v", streamID, solveErr)
+		log.Printf("[STREAM %d] [КАПЧА] RJS: ошибка, переключаюсь на WBV Auto: %v", streamID, solveErr)
 		return requestWebViewCaptcha(streamID, captchaErr, "auto", captchaAutoWebViewTimeout)
 	}
 
-	log.Printf("[STREAM %d] [КАПЧА] AUTO: старт цепочки (captcha attempt %d)", streamID, attempt)
+	log.Printf("[STREAM %d] [КАПЧА] AUTO: старт (попытка %d)", streamID, attempt)
 
 	token, solveErr := solveVkCaptchaV2Attempts(ctx, captchaErr, client, profile, savedProfile, 2)
 	if solveErr == nil {
@@ -676,7 +692,7 @@ func solveCaptchaBySelectedMode(
 	}
 	lastErr := solveErr
 	if isCaptchaSessionDead(solveErr) {
-		log.Printf("[STREAM %d] [КАПЧА] AUTO: сессия капчи мёртва, запрашиваем новую у VK", streamID)
+		log.Printf("[STREAM %d] [КАПЧА] AUTO: сессия капчи истекла, запрашиваю новую у VK", streamID)
 		return "", markCaptchaSessionExpired(streamID)
 	}
 	if errors.Is(solveErr, errCaptchaV2RateLimit) || strings.Contains(strings.ToLower(solveErr.Error()), "rate limit") {
@@ -696,7 +712,7 @@ func solveCaptchaBySelectedMode(
 		}
 		lastErr = solveErr
 		if isWebViewCaptchaTimeout(solveErr) {
-			log.Printf("[STREAM %d] [КАПЧА] AUTO: WBV Auto timeout %d/2", streamID, wbvAttempt)
+			log.Printf("[STREAM %d] [КАПЧА] AUTO: WBV Auto таймаут %d/2", streamID, wbvAttempt)
 		} else {
 			log.Printf("[STREAM %d] [КАПЧА] AUTO: WBV Auto ошибка %d/2: %v", streamID, wbvAttempt, solveErr)
 		}
@@ -722,7 +738,7 @@ func solveCaptchaBySelectedMode(
 	lastErr = solveErr
 	log.Printf("[STREAM %d] [КАПЧА] AUTO: финальная Go v2 ошибка: %v", streamID, solveErr)
 
-	log.Printf("[STREAM %d] [КАПЧА] AUTO: автоцепочка не прошла, открыт ручной WebView", streamID)
+	log.Printf("[STREAM %d] [КАПЧА] AUTO: автоматически не решилась, открыт ручной WebView", streamID)
 	token, solveErr = requestWebViewCaptcha(streamID, captchaErr, "manual", captchaManualWebViewTimeout)
 	if solveErr == nil {
 		log.Printf("[STREAM %d] [КАПЧА] AUTO: ручной WebView решил капчу", streamID)
@@ -765,7 +781,7 @@ func requestWebViewCaptcha(streamID int, captchaErr *VkCaptchaError, mode string
 		if strings.HasPrefix(lowerResult, "error:") {
 			return "", fmt.Errorf("webview captcha failed: %s", result)
 		}
-		log.Printf("[STREAM %d] [КАПЧА] WBV: %s solve succeeded", streamID, mode)
+		log.Printf("[STREAM %d] [КАПЧА] WBV: решена (%s)", streamID, mode)
 		return result, nil
 	case <-waitCtx.Done():
 		return "", fmt.Errorf("webview captcha timed out")
@@ -774,22 +790,6 @@ func requestWebViewCaptcha(streamID int, captchaErr *VkCaptchaError, mode string
 
 func isWebViewCaptchaTimeout(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "timed out")
-}
-
-func turnURLsToAddresses(urls []string) []string {
-	var addresses []string
-	for _, urlStr := range urls {
-		urlStr = strings.TrimSpace(urlStr)
-		if urlStr == "" {
-			continue
-		}
-		clean := strings.Split(urlStr, "?")[0]
-		address := strings.TrimPrefix(strings.TrimPrefix(clean, "turn:"), "turns:")
-		if address != "" {
-			addresses = append(addresses, address)
-		}
-	}
-	return addresses
 }
 
 // ─── GetCreds returns TURN credentials for a given stream ───

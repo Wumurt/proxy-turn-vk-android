@@ -91,6 +91,7 @@ type Dispatcher struct {
 	tunFile       *os.File // не nil в -mode rawtun: сырые IP-пакеты вместо локального WG-loopback
 	ready         chan struct{}
 	clientAddr    atomic.Pointer[net.Addr]
+	pinner        flowPinner // мелкие UDP-потоки → один воркер (только rawtun), см. flow_pin.go
 	mu            sync.Mutex
 	workers       []*WorkerSlot
 	rrIndex       int
@@ -266,9 +267,9 @@ func (d *Dispatcher) readLoop() {
 
 		if atomic.CompareAndSwapUint32(&d.firstPktUp, 0, 1) {
 			if d.tunFile != nil {
-				log.Printf("[ДИСП] [ДЕБАГ] Получен ПЕРВЫЙ пакет от TUN (%d байт)", n)
+				log.Printf("[ДИСП] Первый пакет из TUN (%d байт)", n)
 			} else {
-				log.Printf("[ДИСП] [ДЕБАГ] Получен ПЕРВЫЙ пакет от локального WireGuard (%d байт) с адреса %s", n, addr.String())
+				log.Printf("[ДИСП] Первый пакет от WireGuard (%d байт, %s)", n, addr.String())
 			}
 		}
 
@@ -293,6 +294,14 @@ func (d *Dispatcher) readLoop() {
 			d.rrIndex = (d.rrIndex + 1) % nw
 			d.rrCount = 0
 			d.chunkStartTs = now
+		}
+
+		// rawtun: мелкий UDP (игры, голос, DNS) держим на одном воркере,
+		// чтобы пакеты одного потока не перемешивались между relay.
+		if d.tunFile != nil && d.pinner.send(d.workers, pkt, now) {
+			d.tunSentCount.Add(1)
+			d.mu.Unlock()
+			continue
 		}
 
 		// Маленькие пакеты (вероятно ACK) — отдельный приоритетный канал с
@@ -407,7 +416,7 @@ func (d *Dispatcher) writeLoop() {
 		case pkt := <-d.ReturnCh:
 			if d.tunFile != nil {
 				if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
-					log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно в TUN (%d байт)", len(pkt))
+					log.Printf("[ДИСП] Первый пакет в TUN (%d байт)", len(pkt))
 				}
 				if _, err := d.tunFile.Write(pkt); err != nil {
 					if d.ctx.Err() != nil {
@@ -430,7 +439,7 @@ func (d *Dispatcher) writeLoop() {
 			}
 			addr := *addrPtr
 			if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
-				log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно локальному WireGuard (%d байт) на адрес %s", len(pkt), addr.String())
+				log.Printf("[ДИСП] Первый пакет в WireGuard (%d байт, %s)", len(pkt), addr.String())
 			}
 			if _, err := d.localConn.WriteTo(pkt, addr); err != nil {
 				if d.ctx.Err() != nil {

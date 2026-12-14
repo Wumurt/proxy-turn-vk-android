@@ -29,13 +29,12 @@ import (
 var testKey = bytes.Repeat([]byte{0x2b}, wrapKeyLen)
 
 // referenceWrap builds a packet straight from the format documented at the top
-// of obfs.go, without calling any helper from it. Padding is the single length
-// byte, which is what obfsWrapPacket emits when PaddingMax is 0.
+// of obfs.go, without calling any helper from it. The fixture has no padding.
 func referenceWrap(t *testing.T, key []byte, ssrc uint32, pt uint8, seq uint16, ts uint32, payload []byte) []byte {
 	t.Helper()
 
 	header := make([]byte, 12)
-	header[0] = 0x80 | 0x20 // V=2, P=1, X=0, CC=0
+	header[0] = 0x80 // V=2, P=0, X=0, CC=0
 	header[1] = pt & 0x7F
 	binary.BigEndian.PutUint16(header[2:4], seq)
 	binary.BigEndian.PutUint32(header[4:8], ts)
@@ -52,7 +51,7 @@ func referenceWrap(t *testing.T, key []byte, ssrc uint32, pt uint8, seq uint16, 
 	}
 	out := append([]byte(nil), header...)
 	out = aead.Seal(out, nonce, payload, header)
-	return append(out, 0x01) // padTotal = 1: the length byte itself
+	return out
 }
 
 // referenceWrapExtended builds the 24-byte-header variant (RFC 8285 one-byte
@@ -148,17 +147,13 @@ func TestWrapMatchesReferenceWireFormat(t *testing.T) {
 // (Python cryptography), not by either module.
 const goldenPacket = "a06f123411223344deadbeef3b8711a220ecdf2aea4939ddb0f0e052a2ee426b9f7e4de5a7b8548740fd4bc6044d4897b752bf812c18e3dd7121ce6701"
 
-func TestWrapMatchesGoldenPacket(t *testing.T) {
-	cfg := &ObfsConfig{SSRC: 0xdeadbeef, PayloadType: 111, PaddingMax: 0}
-	state := &ObfsState{initSeq: 0x1234, initTs: 0x11223344}
-
-	got, err := obfsWrapPacket(testKey, []byte("nine bytes of DTLS, more or less"), cfg, state)
+func TestUnwrapAcceptsReleasedGoldenPacket(t *testing.T) {
+	wire, err := hex.DecodeString(goldenPacket)
 	if err != nil {
-		t.Fatalf("obfsWrapPacket: %v", err)
+		t.Fatal(err)
 	}
-	if hex.EncodeToString(got) != goldenPacket {
-		t.Fatalf("wire format drifted from the cross-module golden packet:\n got %s\nwant %s",
-			hex.EncodeToString(got), goldenPacket)
+	if got := string(mustUnwrap(t, testKey, wire)); got != "nine bytes of DTLS, more or less" {
+		t.Fatalf("legacy payload = %q", got)
 	}
 }
 
@@ -193,8 +188,8 @@ func TestWrapSetsRTPHeaderBits(t *testing.T) {
 	if v := wire[0] >> 6; v != 2 {
 		t.Errorf("RTP version = %d, want 2", v)
 	}
-	if wire[0]&0x20 == 0 {
-		t.Error("P bit clear, but wrap always appends a padding length byte")
+	if wire[0]&0x20 != 0 {
+		t.Error("P bit set on a packet with no padding")
 	}
 	if wire[0]&0x10 != 0 {
 		t.Error("X bit set: this client must write the plain 12-byte header")
@@ -238,7 +233,10 @@ func TestWrapUsesRTPHeaderFieldsAsNonce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("chacha20poly1305.New: %v", err)
 	}
-	padLen := int(wire[len(wire)-1])
+	padLen := 0
+	if wire[0]&0x20 != 0 {
+		padLen = int(wire[len(wire)-1])
+	}
 	plain, err := aead.Open(nil, nonce, wire[12:len(wire)-padLen], wire[:12])
 	if err != nil {
 		t.Fatalf("decrypt with header-derived nonce failed: %v", err)
@@ -276,8 +274,11 @@ func TestWrapPaddingStaysWithinConfiguredBound(t *testing.T) {
 		if err != nil {
 			t.Fatalf("packet %d: %v", i, err)
 		}
-		padTotal := int(wire[len(wire)-1])
-		if padTotal < 1 || padTotal > cfg.PaddingMax {
+		padTotal := 0
+		if wire[0]&0x20 != 0 {
+			padTotal = int(wire[len(wire)-1])
+		}
+		if padTotal < 0 || padTotal > cfg.PaddingMax {
 			t.Fatalf("packet %d: padTotal = %d, want 1..%d", i, padTotal, cfg.PaddingMax)
 		}
 		wantLen := rtpHeaderLenLegacy + len(payload) + chacha20poly1305.Overhead + padTotal
@@ -295,19 +296,16 @@ func TestWrapPaddingStaysWithinConfiguredBound(t *testing.T) {
 	}
 }
 
-func TestWrapWithoutPaddingStillEmitsLengthByte(t *testing.T) {
+func TestWrapWithoutPaddingHasExactLength(t *testing.T) {
 	cfg := &ObfsConfig{SSRC: 3, PayloadType: 111, PaddingMax: 0}
 	payload := []byte("no padding")
 	wire, err := obfsWrapPacket(testKey, payload, cfg, &ObfsState{})
 	if err != nil {
-		t.Fatalf("obfsWrapPacket: %v", err)
+		t.Fatal(err)
 	}
-	if got := int(wire[len(wire)-1]); got != 1 {
-		t.Errorf("padTotal = %d, want 1", got)
-	}
-	wantLen := rtpHeaderLenLegacy + len(payload) + chacha20poly1305.Overhead + 1
-	if len(wire) != wantLen {
-		t.Errorf("len = %d, want %d", len(wire), wantLen)
+	wantLen := rtpHeaderLenLegacy + len(payload) + chacha20poly1305.Overhead
+	if len(wire) != wantLen || wire[0]&0x20 != 0 {
+		t.Fatalf("unpadded wire: len=%d want %d, first byte=%#x", len(wire), wantLen, wire[0])
 	}
 }
 
@@ -477,6 +475,10 @@ func TestUnwrapRejectsMalformedPackets(t *testing.T) {
 		out[i] = v
 		return out
 	}
+	withInvalidPadding := func(length byte) []byte {
+		out := withByte(0, 0xA0)
+		return append(out, length)
+	}
 	noPayloadLeft := withByte(0, 0x80)[:rtpHeaderLenLegacy+chacha20poly1305.Overhead] // P bit clear
 
 	// Every one of these inputs also fails the AEAD, so asserting merely that
@@ -491,8 +493,8 @@ func TestUnwrapRejectsMalformedPackets(t *testing.T) {
 		{"header with nothing after it", valid[:rtpHeaderLenLegacy], "packet too short"},
 		{"RTP version 1", withByte(0, 0x60), "not RTP v2"},
 		{"RTP version 0", withByte(0, 0x20), "not RTP v2"},
-		{"padding length zero", withByte(len(valid)-1, 0x00), "invalid padding length"},
-		{"padding longer than the packet", withByte(len(valid)-1, 0xFF), "invalid padding length"},
+		{"padding length zero", withInvalidPadding(0x00), "invalid padding length"},
+		{"padding longer than the packet", withInvalidPadding(0xFF), "invalid padding length"},
 		{"nothing left after the AEAD tag", noPayloadLeft, "no payload"},
 		{"flipped ciphertext bit", withByte(14, valid[14]^0x01), "auth"},
 	} {
@@ -667,10 +669,10 @@ func TestReplayWindowAcceptsEachPacketOnce(t *testing.T) {
 	var w replayWindow
 	pkt := replayWire(1, 10, 10_000_000)
 
-	if !w.accept(pkt) {
+	if !w.accept(testKey, pkt) {
 		t.Fatal("first sighting rejected")
 	}
-	if w.accept(pkt) {
+	if w.accept(testKey, pkt) {
 		t.Fatal("replayed packet accepted a second time")
 	}
 }
@@ -679,7 +681,7 @@ func TestReplayWindowAcceptsAStream(t *testing.T) {
 	var w replayWindow
 	for i := 0; i < 1000; i++ {
 		pkt := replayWire(1, uint16(i), uint32(10_000_000+i*960))
-		if !w.accept(pkt) {
+		if !w.accept(testKey, pkt) {
 			t.Fatalf("packet %d rejected", i)
 		}
 	}
@@ -687,72 +689,47 @@ func TestReplayWindowAcceptsAStream(t *testing.T) {
 
 func TestReplayWindowAcceptsReorderedPacketsWithinTheWindow(t *testing.T) {
 	var w replayWindow
-	if !w.accept(replayWire(1, 5, 10_000_000+5*960)) {
+	if !w.accept(testKey, replayWire(1, 5, 10_000_000+5*960)) {
 		t.Fatal("first packet rejected")
 	}
 	// A packet from slightly earlier, arriving late — normal on a UDP path.
-	if !w.accept(replayWire(1, 3, 10_000_000+3*960)) {
+	if !w.accept(testKey, replayWire(1, 3, 10_000_000+3*960)) {
 		t.Fatal("reordered packet rejected inside the window")
 	}
-	if w.accept(replayWire(1, 3, 10_000_000+3*960)) {
+	if w.accept(testKey, replayWire(1, 3, 10_000_000+3*960)) {
 		t.Fatal("reordered packet accepted twice")
 	}
 }
 
 func TestReplayWindowRejectsForeignSSRC(t *testing.T) {
 	var w replayWindow
-	if !w.accept(replayWire(1, 1, 10_000_000)) {
+	if !w.accept(testKey, replayWire(1, 1, 10_000_000)) {
 		t.Fatal("first packet rejected")
 	}
-	if w.accept(replayWire(2, 2, 10_000_960)) {
+	if w.accept(testKey, replayWire(2, 2, 10_000_960)) {
 		t.Fatal("packet from a different SSRC accepted into an established window")
 	}
 }
 
-func TestReplayWindowRejectsTimestampOlderThanTheSpan(t *testing.T) {
-	const start = uint32(10_000_000)
+func TestReplayWindowRejectsSequenceOlderThanTheSpan(t *testing.T) {
 	var w replayWindow
-	if !w.accept(replayWire(1, 1, start)) {
-		t.Fatal("first packet rejected")
-	}
-
-	tooOld := start - uint32(replayWindowSpan) - 1
-	if w.accept(replayWire(1, 2, tooOld)) {
-		t.Fatalf("packet %d timestamp units old accepted (span is %d)", replayWindowSpan+1, replayWindowSpan)
-	}
-
-	oldestAllowed := start - uint32(replayWindowSpan)
-	if !w.accept(replayWire(1, 3, oldestAllowed)) {
-		t.Fatalf("packet exactly at the edge of the span rejected")
+	high := uint16(10000)
+	span := uint16(replayWindowPackets)
+	if !w.accept(testKey, replayWire(1, high, 1)) ||
+		w.accept(testKey, replayWire(1, high-span-1, 2)) ||
+		!w.accept(testKey, replayWire(1, high-span, 3)) {
+		t.Fatal("incorrect replay-window boundary")
 	}
 }
 
-func TestReplayWindowFollowsTimestampWraparound(t *testing.T) {
+func TestReplayWindowFollowsSequenceWraparound(t *testing.T) {
 	var w replayWindow
-	beforeWrap := uint32(0xFFFFFF00)
-	if !w.accept(replayWire(1, 1, beforeWrap)) {
-		t.Fatal("pre-wrap packet rejected")
-	}
-	// The 32-bit timestamp rolls over; the packet is new, not ancient.
-	afterWrap := uint32(0x00000100)
-	if !w.accept(replayWire(1, 2, afterWrap)) {
-		t.Fatal("packet whose timestamp wrapped past 2^32 was treated as too old")
-	}
-	// A straggler from just before the rollover is still inside the window.
-	if !w.accept(replayWire(1, 3, beforeWrap-960)) {
-		t.Fatal("straggler from before the rollover rejected")
-	}
-	// It is older than what we have seen, so it must not drag the window
-	// forward: mistaking it for a post-rollover packet would add 2^32 to
-	// highestTime and age out every legitimate packet that follows.
-	w.mu.Lock()
-	highest := w.highestTime
-	w.mu.Unlock()
-	if want := uint64(1)<<32 | uint64(afterWrap); highest != want {
-		t.Fatalf("highestTime = %#x after a pre-rollover straggler, want %#x", highest, want)
-	}
-	if w.accept(replayWire(1, 2, afterWrap)) {
-		t.Fatal("post-wrap packet accepted twice")
+	afterWrap := replayWire(1, 1, 3)
+	if !w.accept(testKey, replayWire(1, 65534, 1)) ||
+		!w.accept(testKey, afterWrap) ||
+		!w.accept(testKey, replayWire(1, 65535, 2)) ||
+		w.accept(testKey, afterWrap) {
+		t.Fatal("incorrect replay-window behavior around sequence rollover")
 	}
 }
 
@@ -762,16 +739,16 @@ func TestReplayWindowEvictsEntriesOlderThanTheSpan(t *testing.T) {
 	// Timestamps spread wider than the span, so the oldest entries fall out
 	// of it by the time the map fills up.
 	for i := 0; i < replayWindowMaxEntries; i++ {
-		if !w.accept(replayWire(1, uint16(i), uint32(start+i*960))) {
+		if !w.accept(testKey, replayWire(1, uint16(i), uint32(start+i*960))) {
 			t.Fatalf("packet %d rejected while filling the window", i)
 		}
 	}
 	next := replayWindowMaxEntries
-	if !w.accept(replayWire(1, uint16(next), uint32(start+next*960))) {
+	if !w.accept(testKey, replayWire(1, uint16(next), uint32(start+next*960))) {
 		t.Fatal("window failed to evict aged-out entries and stopped accepting traffic")
 	}
-	if len(w.seen) >= replayWindowMaxEntries {
-		t.Fatalf("map still holds %d entries after eviction", len(w.seen))
+	if len(w.streams[0].seen) >= replayWindowMaxEntries {
+		t.Fatalf("map still holds %d entries after eviction", len(w.streams[0].seen))
 	}
 }
 
@@ -782,18 +759,18 @@ func TestReplayWindowRefusesWhenFullOfRecentEntries(t *testing.T) {
 	var w replayWindow
 	const start = 1000 // below the span, so the cutoff cannot evict anything
 	for i := 0; i < replayWindowMaxEntries; i++ {
-		if !w.accept(replayWire(1, uint16(i), uint32(start+i))) {
+		if !w.accept(testKey, replayWire(1, 7, uint32(start+i))) {
 			t.Fatalf("packet %d rejected while filling the window", i)
 		}
 	}
-	if w.accept(replayWire(1, uint16(replayWindowMaxEntries), uint32(start+replayWindowMaxEntries))) {
+	if w.accept(testKey, replayWire(1, 7, uint32(start+replayWindowMaxEntries))) {
 		t.Fatal("window accepted a packet it had no room to remember")
 	}
 }
 
 func TestReplayWindowRejectsPacketShorterThanTheHeader(t *testing.T) {
 	var w replayWindow
-	if w.accept(make([]byte, rtpHeaderLenLegacy-1)) {
+	if w.accept(testKey, make([]byte, rtpHeaderLenLegacy-1)) {
 		t.Fatal("accepted a packet too short to carry SSRC")
 	}
 }
@@ -814,7 +791,7 @@ func TestReplayWindowCountsAPacketOnceUnderConcurrency(t *testing.T) {
 		go func() {
 			defer done.Done()
 			start.Wait()
-			if w.accept(pkt) {
+			if w.accept(testKey, pkt) {
 				mu.Lock()
 				accepted++
 				mu.Unlock()

@@ -137,7 +137,7 @@ type rawRouter struct {
 // Read/Write ожидают virtio_net_hdr перед каждым пакетом. Нам нужны просто
 // сырые IP-пакеты без какого-либо заголовка, поэтому TUN создаём сами с
 // IFF_TUN|IFF_NO_PI и без IFF_VNET_HDR.
-func createRawTUNFile(name string) (*os.File, error) {
+func createBasicTUNFile(name string, nonblock bool) (*os.File, error) {
 	nfd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open /dev/net/tun: %w", err)
@@ -154,12 +154,16 @@ func createRawTUNFile(name string) (*os.File, error) {
 		return nil, fmt.Errorf("TUNSETIFF: %w", err)
 	}
 
-	if err := unix.SetNonblock(nfd, false); err != nil {
+	if err := unix.SetNonblock(nfd, nonblock); err != nil {
 		unix.Close(nfd)
 		return nil, fmt.Errorf("SetNonblock: %w", err)
 	}
 
 	return os.NewFile(uintptr(nfd), "/dev/net/tun"), nil
+}
+
+func createRawTUNFile(name string) (*os.File, error) {
+	return createBasicTUNFile(name, false)
 }
 
 func newRawRouter() (*rawRouter, error) {
@@ -358,6 +362,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		isMainPass := password != "" && password == db.MainPassword
 		entry, isGenPass := db.Passwords[password]
 		valid := isMainPass || (isGenPass && !isPasswordExpired(entry))
+		releaseExpiredBindingLocked(deviceID, entry, globalWgDev)
 		ownerID := wrapKeyID(password)
 
 		if valid && isGenPass && entry.IsDeactivated {
@@ -521,7 +526,8 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 		// IPv4-пакета всегда 0x45 (версия 4, IHL 5) и никогда не 0xFF, так
 		// что разбор по первому байту безопасен для любой длины.
 		if nn > 0 && (*b)[0] == 0xFF {
-			continue // keepalive
+			answerKeepalive(clientConn, nn) // keepalive
+			continue
 		}
 		if strings.HasPrefix(string((*b)[:nn]), "DISCONNECT_RAW:") {
 			// Клиент явно сообщил об отключении — сразу освобождаем слот,

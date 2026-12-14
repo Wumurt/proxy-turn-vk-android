@@ -3,7 +3,7 @@
 //
 // Этот файл существует потому, что server/obfs.go — вторая копия формата:
 // go_client/ живёт в отдельном Go-модуле, общий код не шарится, и комментарий
-// у rtpHeaderLen просит совпадения байт-в-байт, но проверить это было некому.
+// у rtpHeaderLenLegacy просит совпадения байт-в-байт, но проверить это было некому.
 //
 // Держат совпадение две вещи:
 //
@@ -35,13 +35,12 @@ var obfsTestKey = bytes.Repeat([]byte{0x2b}, wrapKeyLen)
 const goldenPacket = "a06f123411223344deadbeef3b8711a220ecdf2aea4939ddb0f0e052a2ee426b9f7e4de5a7b8548740fd4bc6044d4897b752bf812c18e3dd7121ce6701"
 
 // referenceWrap собирает пакет по описанию формата, ничего не заимствуя из
-// obfs.go. Padding — единственный байт длины, как и выдаёт obfsWrapPacket при
-// PaddingMax == 0.
+// obfs.go. В контрольном пакете нет заполнения.
 func referenceWrap(t *testing.T, key []byte, ssrc uint32, pt uint8, seq uint16, ts uint32, payload []byte) []byte {
 	t.Helper()
 
 	header := make([]byte, 12)
-	header[0] = 0x80 | 0x20 // V=2, P=1, X=0, CC=0
+	header[0] = 0x80 // V=2, P=0, X=0, CC=0
 	header[1] = pt & 0x7F
 	binary.BigEndian.PutUint16(header[2:4], seq)
 	binary.BigEndian.PutUint32(header[4:8], ts)
@@ -58,11 +57,10 @@ func referenceWrap(t *testing.T, key []byte, ssrc uint32, pt uint8, seq uint16, 
 	}
 	out := append([]byte(nil), header...)
 	out = aead.Seal(out, nonce, payload, header)
-	return append(out, 0x01)
+	return out
 }
 
 // referenceWrapExtended собирает 24-байтный вариант с RFC 8285 extension.
-// Клиент его принимает, сервер — нет; см. TestUnwrapRejectsExtendedHeader.
 func referenceWrapExtended(t *testing.T, key []byte, ssrc uint32, pt uint8, seq uint16, ts uint32, payload []byte) []byte {
 	t.Helper()
 
@@ -102,17 +100,13 @@ func mustUnwrap(t *testing.T, key, wire []byte) []byte {
 
 // ─── Контракт с клиентским модулем ───
 
-func TestWrapMatchesGoldenPacket(t *testing.T) {
-	cfg := &ObfsConfig{SSRC: 0xdeadbeef, PayloadType: 111, PaddingMax: 0}
-	state := &ObfsState{initSeq: 0x1234, initTs: 0x11223344}
-
-	got, err := obfsWrapPacket(obfsTestKey, []byte("nine bytes of DTLS, more or less"), cfg, state, nil)
+func TestUnwrapAcceptsReleasedGoldenPacket(t *testing.T) {
+	wire, err := hex.DecodeString(goldenPacket)
 	if err != nil {
-		t.Fatalf("obfsWrapPacket: %v", err)
+		t.Fatal(err)
 	}
-	if hex.EncodeToString(got) != goldenPacket {
-		t.Fatalf("формат разъехался с клиентским модулем:\n получено %s\n ожидалось %s",
-			hex.EncodeToString(got), goldenPacket)
+	if got := string(mustUnwrap(t, obfsTestKey, wire)); got != "nine bytes of DTLS, more or less" {
+		t.Fatalf("legacy payload = %q", got)
 	}
 }
 
@@ -181,7 +175,7 @@ func TestWrapAllocatesWhenDestinationTooSmall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("obfsWrapPacket: %v", err)
 	}
-	if len(out) != rtpHeaderLen+len(payload)+chacha20poly1305.Overhead+1 {
+	if len(out) != rtpHeaderLenLegacy+len(payload)+chacha20poly1305.Overhead {
 		t.Fatalf("длина кадра %d неверна", len(out))
 	}
 	if got := mustUnwrap(t, obfsTestKey, out); !bytes.Equal(got, payload) {
@@ -215,7 +209,10 @@ func TestWrapUsesRTPHeaderFieldsAsNonce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("chacha20poly1305.New: %v", err)
 	}
-	padLen := int(wire[len(wire)-1])
+	padLen := 0
+	if wire[0]&0x20 != 0 {
+		padLen = int(wire[len(wire)-1])
+	}
 	plain, err := aead.Open(nil, nonce, wire[12:len(wire)-padLen], wire[:12])
 	if err != nil {
 		t.Fatalf("расшифровка nonce'ом из заголовка не удалась: %v", err)
@@ -296,8 +293,8 @@ func TestWrapSetsRTPHeaderBits(t *testing.T) {
 	if v := wire[0] >> 6; v != 2 {
 		t.Errorf("версия RTP = %d, ожидалась 2", v)
 	}
-	if wire[0]&0x20 == 0 {
-		t.Error("бит P сброшен, хотя байт длины padding пишется всегда")
+	if wire[0]&0x20 != 0 {
+		t.Error("P bit set on a packet with no padding")
 	}
 	if wire[0]&0x10 != 0 {
 		t.Error("бит X установлен: сервер обязан писать простой 12-байтный заголовок")
@@ -368,11 +365,14 @@ func TestWrapPaddingStaysWithinConfiguredBound(t *testing.T) {
 		if err != nil {
 			t.Fatalf("пакет %d: %v", i, err)
 		}
-		padTotal := int(wire[len(wire)-1])
-		if padTotal < 1 || padTotal > cfg.PaddingMax {
+		padTotal := 0
+		if wire[0]&0x20 != 0 {
+			padTotal = int(wire[len(wire)-1])
+		}
+		if padTotal < 0 || padTotal > cfg.PaddingMax {
 			t.Fatalf("пакет %d: padTotal = %d, ожидался 1..%d", i, padTotal, cfg.PaddingMax)
 		}
-		wantLen := rtpHeaderLen + len(payload) + chacha20poly1305.Overhead + padTotal
+		wantLen := rtpHeaderLenLegacy + len(payload) + chacha20poly1305.Overhead + padTotal
 		if len(wire) != wantLen {
 			t.Fatalf("пакет %d: длина %d, ожидалась %d", i, len(wire), wantLen)
 		}
@@ -387,15 +387,16 @@ func TestWrapPaddingStaysWithinConfiguredBound(t *testing.T) {
 	}
 }
 
-func TestWrapWithoutPaddingStillEmitsLengthByte(t *testing.T) {
+func TestWrapWithoutPaddingHasExactLength(t *testing.T) {
 	cfg := &ObfsConfig{SSRC: 3, PayloadType: 111, PaddingMax: 0}
 	payload := []byte("no padding")
 	wire, err := obfsWrapPacket(obfsTestKey, payload, cfg, &ObfsState{}, nil)
 	if err != nil {
-		t.Fatalf("obfsWrapPacket: %v", err)
+		t.Fatal(err)
 	}
-	if got := int(wire[len(wire)-1]); got != 1 {
-		t.Errorf("padTotal = %d, ожидался 1", got)
+	wantLen := rtpHeaderLenLegacy + len(payload) + chacha20poly1305.Overhead
+	if len(wire) != wantLen || wire[0]&0x20 != 0 {
+		t.Fatalf("unpadded wire: len=%d want %d, first byte=%#x", len(wire), wantLen, wire[0])
 	}
 }
 
@@ -448,14 +449,11 @@ func TestWrapUnwrapRoundTrip(t *testing.T) {
 	}
 }
 
-// Асимметрия, которую стоит зафиксировать явно: клиент 24-байтный вариант
-// принимает (go_client/obfs.go смотрит на бит X), сервер — нет, он всегда
-// считает заголовок 12-байтным. Пакет отвергается на проверке подлинности.
-func TestUnwrapRejectsExtendedHeader(t *testing.T) {
-	wire := referenceWrapExtended(t, obfsTestKey, 0xabcdef01, 111, 4242, 999000, []byte("extended"))
-	dst := make([]byte, len(wire))
-	if _, err := obfsUnwrapPacket(obfsTestKey, wire, dst); err == nil {
-		t.Fatal("сервер принял 24-байтный заголовок, которого не понимает")
+func TestUnwrapAcceptsExtendedHeader(t *testing.T) {
+	payload := []byte("extended RTP")
+	wire := referenceWrapExtended(t, obfsTestKey, 1, 111, 2, 3, payload)
+	if got := mustUnwrap(t, obfsTestKey, wire); !bytes.Equal(got, payload) {
+		t.Fatalf("extended payload = %q", got)
 	}
 }
 
@@ -480,7 +478,11 @@ func TestUnwrapRejectsMalformedPackets(t *testing.T) {
 		out[i] = v
 		return out
 	}
-	noPayloadLeft := withByte(0, 0x80)[:rtpHeaderLen+chacha20poly1305.Overhead] // бит P сброшен
+	withInvalidPadding := func(length byte) []byte {
+		out := withByte(0, 0xA0)
+		return append(out, length)
+	}
+	noPayloadLeft := withByte(0, 0x80)[:rtpHeaderLenLegacy+chacha20poly1305.Overhead] // бит P сброшен
 
 	// Каждый из этих входов не проходит и по AEAD, поэтому проверка «вернулась
 	// хоть какая-то ошибка» осталась бы зелёной с удалённой веткой. Текст
@@ -491,11 +493,11 @@ func TestUnwrapRejectsMalformedPackets(t *testing.T) {
 		wantErr string
 	}{
 		{"пустой", nil, "packet too short"},
-		{"один заголовок", valid[:rtpHeaderLen], "packet too short"},
+		{"один заголовок", valid[:rtpHeaderLenLegacy], "packet too short"},
 		{"версия RTP 1", withByte(0, 0x60), "not RTP v2"},
 		{"версия RTP 0", withByte(0, 0x20), "not RTP v2"},
-		{"нулевая длина padding", withByte(len(valid)-1, 0x00), "invalid padding length"},
-		{"padding длиннее пакета", withByte(len(valid)-1, 0xFF), "invalid padding length"},
+		{"нулевая длина padding", withInvalidPadding(0x00), "invalid padding length"},
+		{"padding длиннее пакета", withInvalidPadding(0xFF), "invalid padding length"},
 		{"после тега ничего не осталось", noPayloadLeft, "no payload"},
 		{"перевёрнутый бит шифротекста", withByte(14, valid[14]^0x01), "auth"},
 	} {
@@ -666,10 +668,10 @@ func TestReplayWindowAcceptsEachPacketOnce(t *testing.T) {
 	var w replayWindow
 	pkt := replayWire(1, 10, 10_000_000)
 
-	if !w.accept(pkt) {
+	if !w.accept(obfsTestKey, pkt) {
 		t.Fatal("первое появление отвергнуто")
 	}
-	if w.accept(pkt) {
+	if w.accept(obfsTestKey, pkt) {
 		t.Fatal("повторно проигранный пакет принят второй раз")
 	}
 }
@@ -677,7 +679,7 @@ func TestReplayWindowAcceptsEachPacketOnce(t *testing.T) {
 func TestReplayWindowAcceptsAStream(t *testing.T) {
 	var w replayWindow
 	for i := 0; i < 1000; i++ {
-		if !w.accept(replayWire(1, uint16(i), uint32(10_000_000+i*960))) {
+		if !w.accept(obfsTestKey, replayWire(1, uint16(i), uint32(10_000_000+i*960))) {
 			t.Fatalf("пакет %d отвергнут", i)
 		}
 	}
@@ -685,65 +687,46 @@ func TestReplayWindowAcceptsAStream(t *testing.T) {
 
 func TestReplayWindowAcceptsReorderedPacketsWithinTheWindow(t *testing.T) {
 	var w replayWindow
-	if !w.accept(replayWire(1, 5, 10_000_000+5*960)) {
+	if !w.accept(obfsTestKey, replayWire(1, 5, 10_000_000+5*960)) {
 		t.Fatal("первый пакет отвергнут")
 	}
-	if !w.accept(replayWire(1, 3, 10_000_000+3*960)) {
+	if !w.accept(obfsTestKey, replayWire(1, 3, 10_000_000+3*960)) {
 		t.Fatal("переупорядоченный пакет отвергнут внутри окна")
 	}
-	if w.accept(replayWire(1, 3, 10_000_000+3*960)) {
+	if w.accept(obfsTestKey, replayWire(1, 3, 10_000_000+3*960)) {
 		t.Fatal("переупорядоченный пакет принят дважды")
 	}
 }
 
 func TestReplayWindowRejectsForeignSSRC(t *testing.T) {
 	var w replayWindow
-	if !w.accept(replayWire(1, 1, 10_000_000)) {
+	if !w.accept(obfsTestKey, replayWire(1, 1, 10_000_000)) {
 		t.Fatal("первый пакет отвергнут")
 	}
-	if w.accept(replayWire(2, 2, 10_000_960)) {
+	if w.accept(obfsTestKey, replayWire(2, 2, 10_000_960)) {
 		t.Fatal("пакет с чужим SSRC принят в установившееся окно")
 	}
 }
 
-func TestReplayWindowRejectsTimestampOlderThanTheSpan(t *testing.T) {
-	const start = uint32(10_000_000)
+func TestReplayWindowRejectsSequenceOlderThanTheSpan(t *testing.T) {
 	var w replayWindow
-	if !w.accept(replayWire(1, 1, start)) {
-		t.Fatal("первый пакет отвергнут")
-	}
-	if w.accept(replayWire(1, 2, start-uint32(replayWindowSpan)-1)) {
-		t.Fatal("принят пакет старше окна")
-	}
-	if !w.accept(replayWire(1, 3, start-uint32(replayWindowSpan))) {
-		t.Fatal("пакет ровно на границе окна отвергнут")
+	high := uint16(10000)
+	span := uint16(replayWindowPackets)
+	if !w.accept(obfsTestKey, replayWire(1, high, 1)) ||
+		w.accept(obfsTestKey, replayWire(1, high-span-1, 2)) ||
+		!w.accept(obfsTestKey, replayWire(1, high-span, 3)) {
+		t.Fatal("incorrect replay-window boundary")
 	}
 }
 
-func TestReplayWindowFollowsTimestampWraparound(t *testing.T) {
+func TestReplayWindowFollowsSequenceWraparound(t *testing.T) {
 	var w replayWindow
-	beforeWrap := uint32(0xFFFFFF00)
-	if !w.accept(replayWire(1, 1, beforeWrap)) {
-		t.Fatal("пакет до переполнения отвергнут")
-	}
-	afterWrap := uint32(0x00000100)
-	if !w.accept(replayWire(1, 2, afterWrap)) {
-		t.Fatal("пакет после переполнения 32-битного timestamp сочтён слишком старым")
-	}
-	if !w.accept(replayWire(1, 3, beforeWrap-960)) {
-		t.Fatal("отставший пакет из-до переполнения отвергнут")
-	}
-	// Он старше уже виденного и двигать окно вперёд не должен: принять его за
-	// послепереполненный — значит прибавить к highestTime 2^32 и состарить всё,
-	// что придёт следом.
-	w.mu.Lock()
-	highest := w.highestTime
-	w.mu.Unlock()
-	if want := uint64(1)<<32 | uint64(afterWrap); highest != want {
-		t.Fatalf("highestTime = %#x после отставшего пакета, ожидалось %#x", highest, want)
-	}
-	if w.accept(replayWire(1, 2, afterWrap)) {
-		t.Fatal("послепереполненный пакет принят дважды")
+	afterWrap := replayWire(1, 1, 3)
+	if !w.accept(obfsTestKey, replayWire(1, 65534, 1)) ||
+		!w.accept(obfsTestKey, afterWrap) ||
+		!w.accept(obfsTestKey, replayWire(1, 65535, 2)) ||
+		w.accept(obfsTestKey, afterWrap) {
+		t.Fatal("incorrect replay-window behavior around sequence rollover")
 	}
 }
 
@@ -751,16 +734,16 @@ func TestReplayWindowEvictsEntriesOlderThanTheSpan(t *testing.T) {
 	var w replayWindow
 	const start = 10_000_000
 	for i := 0; i < replayWindowMaxEntries; i++ {
-		if !w.accept(replayWire(1, uint16(i), uint32(start+i*960))) {
+		if !w.accept(obfsTestKey, replayWire(1, uint16(i), uint32(start+i*960))) {
 			t.Fatalf("пакет %d отвергнут при заполнении окна", i)
 		}
 	}
 	next := replayWindowMaxEntries
-	if !w.accept(replayWire(1, uint16(next), uint32(start+next*960))) {
+	if !w.accept(obfsTestKey, replayWire(1, uint16(next), uint32(start+next*960))) {
 		t.Fatal("окно не вытеснило устаревшие записи и перестало принимать трафик")
 	}
-	if len(w.seen) >= replayWindowMaxEntries {
-		t.Fatalf("после вытеснения в карте всё ещё %d записей", len(w.seen))
+	if len(w.streams[0].seen) >= replayWindowMaxEntries {
+		t.Fatalf("после вытеснения в карте всё ещё %d записей", len(w.streams[0].seen))
 	}
 }
 
@@ -770,18 +753,18 @@ func TestReplayWindowRefusesWhenFullOfRecentEntries(t *testing.T) {
 	var w replayWindow
 	const start = 1000 // ниже span, поэтому cutoff никого не вытеснит
 	for i := 0; i < replayWindowMaxEntries; i++ {
-		if !w.accept(replayWire(1, uint16(i), uint32(start+i))) {
+		if !w.accept(obfsTestKey, replayWire(1, 7, uint32(start+i))) {
 			t.Fatalf("пакет %d отвергнут при заполнении окна", i)
 		}
 	}
-	if w.accept(replayWire(1, uint16(replayWindowMaxEntries), uint32(start+replayWindowMaxEntries))) {
+	if w.accept(obfsTestKey, replayWire(1, 7, uint32(start+replayWindowMaxEntries))) {
 		t.Fatal("окно приняло пакет, который ему негде запомнить")
 	}
 }
 
 func TestReplayWindowRejectsPacketShorterThanTheHeader(t *testing.T) {
 	var w replayWindow
-	if w.accept(make([]byte, rtpHeaderLen-1)) {
+	if w.accept(obfsTestKey, make([]byte, rtpHeaderLenLegacy-1)) {
 		t.Fatal("принят пакет короче, чем нужно для SSRC")
 	}
 }
@@ -802,7 +785,7 @@ func TestReplayWindowCountsAPacketOnceUnderConcurrency(t *testing.T) {
 		go func() {
 			defer done.Done()
 			start.Wait()
-			if w.accept(pkt) {
+			if w.accept(obfsTestKey, pkt) {
 				mu.Lock()
 				accepted++
 				mu.Unlock()
